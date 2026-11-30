@@ -1,0 +1,21 @@
+# essl-adms-node
+
+> Node.js receiver for eSSL / ZKTeco AiFace Mars attendance devices. Devices push punches, users and faces over the ADMS (iClock) HTTP protocol. The service stores punches, relays users and faces between devices, offers a management API for an HRMS, and sends signed webhooks.
+
+## Start here
+- [AGENTS.md](AGENTS.md): overview, layout, tests, rules for AI agents
+- [README.md](README.md): full guide (setup, configuration, devices, relay, API, Docker, security)
+
+## Docs
+- [docs/api.md](docs/api.md): management API calls
+- [docs/webhooks.md](docs/webhooks.md): events, signing, retries, webhook-only mode
+- [docs/storage.md](docs/storage.md): storage backends
+- [docs/deployment.md](docs/deployment.md): deployment
+- [docs/dynamodb-design.md](docs/dynamodb-design.md): DynamoDB table design
+- [db/schema/README.md](db/schema/README.md): database schemas and data dictionary
+
+## Code
+- [server.js](server.js): device protocol, relay, startup
+- [api.js](api.js): management API
+- [webhook.js](webhook.js): outbox delivery and signing
+- [storage/](storage/): one file per backend
