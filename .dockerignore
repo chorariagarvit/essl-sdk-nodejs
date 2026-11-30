@@ -1,0 +1,11 @@
+data
+db
+node_modules
+.git
+.gitignore
+Dockerfile
+.dockerignore
+*.log
+*.md
+.env
+.env.*

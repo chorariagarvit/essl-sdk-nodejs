@@ -1,0 +1,260 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  eSSL attendance receiver - DynamoDB tables, a KMS key for biometric templates, and two least-privilege
+  policies (receiver read/write, HRMS read-only). The same tables exist as plain JSON in db/schema/dynamodb.json (no CloudFormation needed). Aurora script (db/schema/postgres.sql) is kept
+  separately and is not touched by this stack.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: essl
+    Description: Prefix for every resource name (tables become <Prefix>-punches etc.).
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+  QueueRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Finished commands are deleted by TTL after this many days.
+
+Resources:
+
+  # ---------------------------------------------------------------------------------------
+  # KMS key used ONLY for face templates. The HRMS policy never gets kms:Decrypt on it.
+  # ---------------------------------------------------------------------------------------
+  TemplatesKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${Prefix} face templates (biometric data)'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountAdmin
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+
+  TemplatesKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${Prefix}-face-templates'
+      TargetKeyId: !Ref TemplatesKey
+
+  # ---------------------------------------------------------------------------------------
+  # Punches: one item per accepted verification.
+  #   PK employee_pin  = the device user ID (the HRMS maps it to its own employee record)
+  #   SK punch_key     = <UTC ISO-8601 timestamp>#<serial_number>     e.g. 2026-11-27T04:16:54Z#TBS2262800809
+  # The key contains serial + time, so a device re-sending the same punch is a no-op when the
+  # receiver writes with ConditionExpression attribute_not_exists(employee_pin).
+  # ---------------------------------------------------------------------------------------
+  PunchesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${Prefix}-punches'
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true }          # AWS managed key (no biometric data in this table)
+      StreamSpecification: { StreamViewType: NEW_IMAGE }   # HRMS can consume new punches as events
+      AttributeDefinitions:
+        - { AttributeName: employee_pin,  AttributeType: S }
+        - { AttributeName: punch_key,     AttributeType: S }
+        - { AttributeName: work_date,     AttributeType: S }   # IST calendar date, YYYY-MM-DD
+        - { AttributeName: date_key,      AttributeType: S }   # <UTC timestamp>#<employee_pin>#<serial>
+        - { AttributeName: serial_number, AttributeType: S }
+      KeySchema:
+        - { AttributeName: employee_pin, KeyType: HASH }
+        - { AttributeName: punch_key,    KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: by_work_date            # "all punches on <date>" (daily attendance for everyone)
+          KeySchema:
+            - { AttributeName: work_date, KeyType: HASH }
+            - { AttributeName: date_key,  KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: by_device               # "recent punches from one device" (operations / debugging)
+          KeySchema:
+            - { AttributeName: serial_number, KeyType: HASH }
+            - { AttributeName: punch_key,     KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
+  # ---------------------------------------------------------------------------------------
+  # Devices. Also holds cmd_seq, the atomic counter that issues command IDs (UpdateItem ADD 1).
+  # ---------------------------------------------------------------------------------------
+  DevicesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${Prefix}-devices'
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: serial_number, AttributeType: S }
+      KeySchema:
+        - { AttributeName: serial_number, KeyType: HASH }
+
+  # ---------------------------------------------------------------------------------------
+  # Users as held by each device. PK serial_number, SK user_pin.
+  # ---------------------------------------------------------------------------------------
+  DeviceUsersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${Prefix}-device-users'
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: serial_number, AttributeType: S }
+        - { AttributeName: user_pin,      AttributeType: S }
+      KeySchema:
+        - { AttributeName: serial_number, KeyType: HASH }
+        - { AttributeName: user_pin,      KeyType: RANGE }
+
+  # ---------------------------------------------------------------------------------------
+  # Command queue. PK serial_number, SK cmd_id = zero-padded 12-digit number from the counter,
+  # so commands sort in the order they were queued.
+  #   open_serial  is set ONLY while status is pending/sent. The sparse index below therefore lists
+  #                just the open commands - the device poll (every few seconds) is a cheap Query.
+  #   Dedupe lock  item with cmd_id = 'KEY#<dedupe_key>' written with attribute_not_exists, deleted
+  #                when the command finishes: stops the same user/template being queued twice.
+  #   expires_at   TTL (epoch seconds) set when a command finishes.
+  # ---------------------------------------------------------------------------------------
+  CommandQueueTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${Prefix}-command-queue'
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true }
+      TimeToLiveSpecification: { AttributeName: expires_at, Enabled: true }
+      AttributeDefinitions:
+        - { AttributeName: serial_number, AttributeType: S }
+        - { AttributeName: cmd_id,        AttributeType: S }
+        - { AttributeName: open_serial,   AttributeType: S }
+      KeySchema:
+        - { AttributeName: serial_number, KeyType: HASH }
+        - { AttributeName: cmd_id,        KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: open_commands
+          KeySchema:
+            - { AttributeName: open_serial, KeyType: HASH }
+            - { AttributeName: cmd_id,      KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
+  # ---------------------------------------------------------------------------------------
+  # Face templates: biometric, sensitive. Separate table, separate CMK, never granted to the HRMS.
+  #   PK serial_number, SK template_key = <pin>#<type>#<no>#<index>   e.g. 4#9#0#0
+  # ---------------------------------------------------------------------------------------
+  FaceTemplatesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${Prefix}-face-templates'
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !GetAtt TemplatesKey.Arn
+      AttributeDefinitions:
+        - { AttributeName: serial_number, AttributeType: S }
+        - { AttributeName: template_key,  AttributeType: S }
+      KeySchema:
+        - { AttributeName: serial_number, KeyType: HASH }
+        - { AttributeName: template_key,  KeyType: RANGE }
+
+  # ---------------------------------------------------------------------------------------
+  # Policies. Attach the receiver policy to the Lambda/ECS role that runs the receiver, and the HRMS
+  # policy to the HRMS application role. Neither is attached to anything by this stack.
+  # ---------------------------------------------------------------------------------------
+  ReceiverPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${Prefix}-receiver-rw'
+      Description: Read/write access to the receiver tables, including face templates.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: Tables
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:DeleteItem
+              - dynamodb:Query
+              - dynamodb:BatchGetItem
+              - dynamodb:BatchWriteItem
+            Resource:
+              - !GetAtt PunchesTable.Arn
+              - !Sub '${PunchesTable.Arn}/index/*'
+              - !GetAtt DevicesTable.Arn
+              - !GetAtt DeviceUsersTable.Arn
+              - !GetAtt CommandQueueTable.Arn
+              - !Sub '${CommandQueueTable.Arn}/index/*'
+              - !GetAtt FaceTemplatesTable.Arn
+          - Sid: TemplatesKeyUse
+            Effect: Allow
+            Action: [ 'kms:Decrypt', 'kms:Encrypt', 'kms:GenerateDataKey', 'kms:DescribeKey' ]
+            Resource: !GetAtt TemplatesKey.Arn
+
+  HrmsReadPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${Prefix}-hrms-read'
+      Description: Read-only access to punches, devices and device users. No templates, no command queue.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadTables
+            Effect: Allow
+            Action: [ 'dynamodb:GetItem', 'dynamodb:BatchGetItem', 'dynamodb:Query' ]
+            Resource:
+              - !GetAtt PunchesTable.Arn
+              - !Sub '${PunchesTable.Arn}/index/*'
+              - !GetAtt DevicesTable.Arn
+          # device-users: only these attributes. raw_line (what the device reported, including a device password) is NOT readable.
+          # DynamoDB enforces this by requiring the caller to ask for specific attributes: ProjectionExpression limited to the list below.
+          - Sid: ReadDeviceUsersSafeAttributes
+            Effect: Allow
+            Action: [ 'dynamodb:GetItem', 'dynamodb:BatchGetItem', 'dynamodb:Query' ]
+            Resource: !GetAtt DeviceUsersTable.Arn
+            Condition:
+              ForAllValues:StringEquals:
+                'dynamodb:Attributes': [ serial_number, user_pin, name, privilege, card_number, group_no, updated_at ]
+              StringEqualsIfExists:
+                'dynamodb:Select': SPECIFIC_ATTRIBUTES
+          - Sid: ReadPunchStream
+            Effect: Allow
+            Action:
+              - dynamodb:DescribeStream
+              - dynamodb:GetRecords
+              - dynamodb:GetShardIterator
+              - dynamodb:ListStreams
+            Resource: !Sub '${PunchesTable.Arn}/stream/*'
+
+Outputs:
+  PunchesTableName:      { Value: !Ref PunchesTable }
+  PunchesStreamArn:      { Value: !GetAtt PunchesTable.StreamArn }
+  DevicesTableName:      { Value: !Ref DevicesTable }
+  DeviceUsersTableName:  { Value: !Ref DeviceUsersTable }
+  CommandQueueTableName: { Value: !Ref CommandQueueTable }
+  FaceTemplatesTableName: { Value: !Ref FaceTemplatesTable }
+  TemplatesKeyArn:       { Value: !GetAtt TemplatesKey.Arn }
+  ReceiverPolicyArn:     { Value: !Ref ReceiverPolicy }
+  HrmsReadPolicyArn:     { Value: !Ref HrmsReadPolicy }

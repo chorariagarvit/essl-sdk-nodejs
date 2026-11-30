@@ -1,0 +1,97 @@
+{
+  "_readme": "DynamoDB tables for the eSSL push receiver (STORAGE=dynamodb). Each entry under \"tables\" is a CreateTable input (valid for `aws dynamodb create-table --cli-input-json` and the SDK). Create them with: node db/schema/dynamodb-create.mjs   (it adds the table-name prefix, waits until active, turns on the time-to-live attributes and point-in-time recovery, and skips tables that already exist). infra/dynamodb.yaml holds the same tables as a CloudFormation template.",
+  "tableNamePrefix": "essl",
+  "tables": [
+    {
+      "TableName": "essl-punches",
+      "_comment": "One item per counted punch. PK employee_pin = the device user ID; SK punch_key = '<UTC ISO time>#<serial>' (so a re-sent punch is a no-op). work_date is the IST date. The stream lets the HRMS react to new punches.",
+      "BillingMode": "PAY_PER_REQUEST",
+      "DeletionProtectionEnabled": true,
+      "StreamSpecification": { "StreamEnabled": true, "StreamViewType": "NEW_IMAGE" },
+      "AttributeDefinitions": [
+        { "AttributeName": "employee_pin", "AttributeType": "S" },
+        { "AttributeName": "punch_key", "AttributeType": "S" },
+        { "AttributeName": "work_date", "AttributeType": "S" },
+        { "AttributeName": "date_key", "AttributeType": "S" },
+        { "AttributeName": "serial_number", "AttributeType": "S" }
+      ],
+      "KeySchema": [
+        { "AttributeName": "employee_pin", "KeyType": "HASH" },
+        { "AttributeName": "punch_key", "KeyType": "RANGE" }
+      ],
+      "GlobalSecondaryIndexes": [
+        {
+          "IndexName": "by_work_date",
+          "KeySchema": [ { "AttributeName": "work_date", "KeyType": "HASH" }, { "AttributeName": "date_key", "KeyType": "RANGE" } ],
+          "Projection": { "ProjectionType": "ALL" }
+        },
+        {
+          "IndexName": "by_device",
+          "KeySchema": [ { "AttributeName": "serial_number", "KeyType": "HASH" }, { "AttributeName": "punch_key", "KeyType": "RANGE" } ],
+          "Projection": { "ProjectionType": "ALL" }
+        }
+      ]
+    },
+    {
+      "TableName": "essl-devices",
+      "_comment": "One item per device (PK serial_number). Also holds cmd_seq, the atomic counter that issues command ids.",
+      "BillingMode": "PAY_PER_REQUEST",
+      "DeletionProtectionEnabled": true,
+      "AttributeDefinitions": [ { "AttributeName": "serial_number", "AttributeType": "S" } ],
+      "KeySchema": [ { "AttributeName": "serial_number", "KeyType": "HASH" } ]
+    },
+    {
+      "TableName": "essl-device-users",
+      "_comment": "Users as held by each device. raw_line (what the device reported, can include a device password) must stay out of the HRMS policy: see infra/dynamodb.yaml.",
+      "BillingMode": "PAY_PER_REQUEST",
+      "DeletionProtectionEnabled": true,
+      "AttributeDefinitions": [
+        { "AttributeName": "serial_number", "AttributeType": "S" },
+        { "AttributeName": "user_pin", "AttributeType": "S" }
+      ],
+      "KeySchema": [
+        { "AttributeName": "serial_number", "KeyType": "HASH" },
+        { "AttributeName": "user_pin", "KeyType": "RANGE" }
+      ]
+    },
+    {
+      "TableName": "essl-command-queue",
+      "_comment": "Commands waiting for a device (SK cmd_id = zero-padded number). Also holds, under reserved partitions: lock items KEY#<key> (same command already in flight), __tombstones__ (users deleted through the API) and __events__ (the webhook outbox). expires_at is the time-to-live attribute. open_serial is set only while a command is pending/sent, so the open_commands index is sparse.",
+      "BillingMode": "PAY_PER_REQUEST",
+      "DeletionProtectionEnabled": true,
+      "AttributeDefinitions": [
+        { "AttributeName": "serial_number", "AttributeType": "S" },
+        { "AttributeName": "cmd_id", "AttributeType": "S" },
+        { "AttributeName": "open_serial", "AttributeType": "S" }
+      ],
+      "KeySchema": [
+        { "AttributeName": "serial_number", "KeyType": "HASH" },
+        { "AttributeName": "cmd_id", "KeyType": "RANGE" }
+      ],
+      "GlobalSecondaryIndexes": [
+        {
+          "IndexName": "open_commands",
+          "KeySchema": [ { "AttributeName": "open_serial", "KeyType": "HASH" }, { "AttributeName": "cmd_id", "KeyType": "RANGE" } ],
+          "Projection": { "ProjectionType": "ALL" }
+        }
+      ]
+    },
+    {
+      "TableName": "essl-face-templates",
+      "_comment": "Biometric personal data (faces, fingerprints). SK template_key = '<pin>#<type>#<no>#<index>'. Give it its own KMS key (dynamodb-create.mjs: TEMPLATES_KMS_KEY_ARN) and never grant it to the HRMS.",
+      "BillingMode": "PAY_PER_REQUEST",
+      "DeletionProtectionEnabled": true,
+      "AttributeDefinitions": [
+        { "AttributeName": "serial_number", "AttributeType": "S" },
+        { "AttributeName": "template_key", "AttributeType": "S" }
+      ],
+      "KeySchema": [
+        { "AttributeName": "serial_number", "KeyType": "HASH" },
+        { "AttributeName": "template_key", "KeyType": "RANGE" }
+      ]
+    }
+  ],
+  "timeToLive": { "essl-command-queue": "expires_at" },
+  "pointInTimeRecovery": true,
+  "customerManagedKeyFor": "essl-face-templates"
+}

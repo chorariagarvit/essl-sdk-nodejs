@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Runtime data: punches, users, FACE TEMPLATES (biometric), command queue, raw logs. Never commit.
+data/
+
+# Real configuration and secrets. Only .env.example is committed.
+.env
+.env.*
+!.env.example
+
+# Vendor files kept for reference only (licensed, and the web apps contain sample databases and default logins)
+reference/
+
+# Logs and editor / OS noise
+*.log
+.DS_Store
+.vscode/
+.idea/
