@@ -100,11 +100,12 @@ async function touchDevice(sn, ip, info) {
 //   30 enroll user, 36 other user info, 68/69 user photo, 70 name, 71 permissions, 100 RF card, 101 ?, 114 face
 const SYNC_OPS = new Set(['30', '36', '68', '69', '70', '71', '100', '101', '114']);
 const FINGER_OPS = new Set(['6', '31']);                               // 6 enroll a fingerprint, 31 change a fingerprint's attributes
+const QUIET_OPS = new Set(['0', '1', '3', '4', '5', '21', '29', '34']);   // power on/off, alarms, menu, settings, time, unlock, anti-passback: nothing to copy
 async function onOpLog(sn, body) {
   for (const line of body.split('\n').map(l => l.trim()).filter(l => l.startsWith('OPLOG'))) {
     const f = line.split('\t'), op = f[0].split(' ')[1], pin = (f[3] || '').trim();
     const finger = FINGER_OPS.has(op);
-    if (!SYNC_OPS.has(op) && !finger) continue;
+    if (!SYNC_OPS.has(op) && !finger) { if (!QUIET_OPS.has(op)) console.log(`OPLOG op=${op} pin=${pin} on ${sn}: not acted on (if this was a card or fingerprint change, tell the maintainer the code)`); continue; }
     if (/^\d{1,9}$/.test(pin) && pin !== '0') await storage.enqueue(sn, `DATA QUERY USERINFO PIN=${pin}`, `q:user:${pin}`, 'relay');
     if (await storage.enqueue(sn, `DATA QUERY BIODATA Type=${finger ? 1 : 9}`, finger ? 'q:bio:1' : 'q:bio', 'relay')) console.log(`CHANGE op=${op} pin=${pin} on ${sn}: asking it to upload`);
   }
@@ -203,6 +204,10 @@ async function relayPair(inv, fromSn, toSn, gone = new Set()) {
     const t = to.users[pin];
     if (!t || (!t.name && u.name)) {                       // missing user, or target has no name yet
       if (await storage.enqueue(toSn, `DATA UPDATE USERINFO ${u.raw}`, `user:${pin}:${u.name}`, 'relay')) console.log(`RELAY user ${pin} ${fromSn} -> ${toSn}`);
+    }
+    else if (u.card && !t.card && t.raw) {                  // card added on one device: fill the gap on the other (never replaces a card it already has)
+      const raw = t.raw.split('\t').map(x => (x.startsWith('Card=') ? `Card=${u.card}` : x)).join('\t');
+      if (await storage.enqueue(toSn, `DATA UPDATE USERINFO ${raw}`, `card:${pin}:${u.card}`, 'relay')) console.log(`RELAY card of ${pin} ${fromSn} -> ${toSn}`);
     }
   }
   for (const [key, b] of Object.entries(from.bio)) {

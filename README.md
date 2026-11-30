@@ -343,6 +343,7 @@ STORAGE=files node test/webhook.mjs     # webhooks: signing, retries, dead list,
 STORAGE=files node test/health.mjs      # /health and /api/health, including a storage failure                      (18 checks; 14 on databases)
 STORAGE=files node test/sync.mjs        # device sync (users + biodata returned), timeouts, refusals, per-poll and upload caps  (32 checks)
 STORAGE=files node test/changeid.mjs    # change a user's ID: copies user + faces + fingerprints, old ID removed last   (15 checks)
+STORAGE=files node test/card.mjs        # a card added at one device reaches the other, never replaces an existing card   (3 checks)
 node test/webhookmode.mjs               # WEBHOOK=yes: no database used, warm-up, memory-only behaviour
 STORAGE=files node test/fingerprint.mjs # fingerprints in both device formats: read, copied, synced, enrollment trigger, overrides (15 checks)
 ```
