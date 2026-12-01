@@ -30,7 +30,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { parseAddress, isLocalIp, needsPort, ipOf } from './devices-env.js';
 import { parseTemplateLine } from './storage/common.js';
 
-const PIN = /^\d{1,9}$/, CARD = /^\d{1,12}$/, SERIAL = /^[A-Za-z0-9_-]{4,40}$/;
+const PIN = /^[A-Za-z0-9]{1,14}$/, CARD = /^\d{1,12}$/, SERIAL = /^[A-Za-z0-9_-]{4,40}$/;
 const sha = s => createHash('sha256').update(s).digest();
 const userCmd = (pin, name, card) => ['DATA UPDATE USERINFO PIN=' + pin, 'Name=' + name, 'Pri=0', 'Passwd=', 'Card=' + card,
   'Grp=1', 'TZ=0000000100000000', 'Verify=-1', 'ViceCard=', 'Expires=0', 'StartDatetime=0', 'EndDatetime=0'].join('\t');
@@ -117,7 +117,7 @@ export function startApi({ storage, registered, deviceMap, onDeviceChanged, webh
     if (typeof raw !== 'string' || !/^[\x20-\x7e]{1,64}$/.test(raw)) throw new HttpError(400, '"reference" must be 1 to 64 printable characters');
     return raw;
   };
-  const needPin = pin => { if (!PIN.test(pin || '')) throw new HttpError(400, '"pin" must be 1 to 9 digits'); return pin; };
+  const needPin = pin => { if (!PIN.test(pin || '')) throw new HttpError(400, '"pin" must be 1 to 14 letters or digits'); return pin; };
 
   // What a client may see about users: never the raw line (it can hold a password), never template data.
   const present = (pin, perDevice) => {
@@ -269,7 +269,7 @@ export function startApi({ storage, registered, deviceMap, onDeviceChanged, webh
         if (newPin === pin) throw new HttpError(400, '"newPin" is the same as the current ID');
         const deleteOld = body.deleteOld === true, allowAdmin = body.allowAdmin === true;
         const inv = await storage.getInventory(), results = {};
-        const swap = (s, from, to) => s.replace(new RegExp(`^(FP )?(${from})=\\d+`, 'i'), (_, fp, k) => `${fp || ''}${k}=${to}`);
+        const swap = (s, from, to) => s.replace(new RegExp(`^(FP )?(${from})=[^\\t]+`, 'i'), (_, fp, k) => `${fp || ''}${k}=${to}`);
         let queued = false;
         for (const sn of await targets(body.devices)) {
           const d = inv[sn] || { users: {}, bio: {} }, u = d.users[pin];

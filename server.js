@@ -106,7 +106,7 @@ async function onOpLog(sn, body) {
     const f = line.split('\t'), op = f[0].split(' ')[1], pin = (f[3] || '').trim();
     const finger = FINGER_OPS.has(op);
     if (!SYNC_OPS.has(op) && !finger) { if (!QUIET_OPS.has(op)) console.log(`OPLOG op=${op} pin=${pin} on ${sn}: not acted on (if this was a card or fingerprint change, tell the maintainer the code)`); continue; }
-    if (/^\d{1,9}$/.test(pin) && pin !== '0') await storage.enqueue(sn, `DATA QUERY USERINFO PIN=${pin}`, `q:user:${pin}`, 'relay');
+    if (/^[A-Za-z0-9]{1,14}$/.test(pin) && pin !== '0') await storage.enqueue(sn, `DATA QUERY USERINFO PIN=${pin}`, `q:user:${pin}`, 'relay');
     if (await storage.enqueue(sn, `DATA QUERY BIODATA Type=${finger ? 1 : 9}`, finger ? 'q:bio:1' : 'q:bio', 'relay')) console.log(`CHANGE op=${op} pin=${pin} on ${sn}: asking it to upload`);
   }
 }
@@ -159,7 +159,7 @@ async function announceDeviceDeletes(sn, body) {
   const gone = await storage.deletedPins();
   for (const line of body.split('\n').map(l => l.trim()).filter(l => l.startsWith('OPLOG 9\t'))) {
     const f = line.split('\t'), pin = (f[3] || '').trim(), at = (f[2] || '').trim();
-    if (!/^\d{1,9}$/.test(pin) || pin === '0' || !/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(at)) continue;
+    if (!/^[A-Za-z0-9]{1,14}$/.test(pin) || pin === '0' || !/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(at)) continue;
     await announce('user.deleted', async () => ({ device: await deviceView(sn), pin, deletedAt: at, deletedAtUtc: toUtcIso(at), viaApi: gone.has(pin) }));
   }
 }

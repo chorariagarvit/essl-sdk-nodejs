@@ -48,7 +48,7 @@ const onDevicePort = await (await fetch(`http://127.0.0.1:${PORT}/api/users`)).t
 ok(onDevicePort.trim() === 'OK', 'the API is NOT reachable on the device port');
 
 console.log('add user (only where missing)');
-ok((await api('POST', '/api/users', { pin: 'abc', name: 'x' })).status === 400, 'bad pin -> 400');
+ok((await api('POST', '/api/users', { pin: 'a-c', name: 'x' })).status === 400, 'bad pin -> 400');
 ok((await api('POST', '/api/users', { pin: '501', name: 'a'.repeat(18) })).status === 400, 'name over 17 characters -> 400');
 ok((await api('POST', '/api/users', { pin: '501', name: 'a=b' })).status === 400, 'name with "=" -> 400');
 ok((await api('POST', '/api/users', { pin: '501', devices: ['NOSUCHDEVICE'] })).status === 400, 'unknown device -> 400');
