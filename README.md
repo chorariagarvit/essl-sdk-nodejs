@@ -138,7 +138,7 @@ Everything is an environment variable. [`.env.example`](.env.example) lists them
 | Receiver | `PORT` |
 | Storage | `STORAGE`, `DATA_DIR`, `AWS_REGION`, `DYNAMODB_TABLE_PREFIX`, `DATABASE_URL`, `PGSSLMODE`, `MYSQL_URL`, `MYSQL_SSL`, `MONGODB_URI`, `MONGODB_DB` |
 | Devices | `DEVICES` |
-| Behaviour | `DUPLICATE_PUNCH_SECONDS`, `REGISTERED_ONLY`, `RELAY`, `COMMANDS_PER_POLL`, `MAX_BODY_MB`, `DIRECTION_REFRESH_SECONDS`, `QUEUE_RETENTION_DAYS`, `RAW_LOG_BODY` |
+| Behaviour | `DUPLICATE_PUNCH_SECONDS`, `DEVICE_UTC_OFFSET`, `REGISTERED_ONLY`, `RELAY`, `COMMANDS_PER_POLL`, `COMMAND_TIMEOUT_SECONDS`, `COMMAND_MAX_ATTEMPTS`, `MAX_BODY_MB`, `DIRECTION_REFRESH_SECONDS`, `QUEUE_RETENTION_DAYS`, `RAW_LOG_BODY`, `RAW_LOG_POLLS` |
 | Management API | `API_PORT`, `API_PASSWORD`, `API_HOST` |
 | Webhook | `WEBHOOK` (yes = webhook-only mode, no database, memory only, single instance), `WEBHOOK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_EVENTS`, `WEBHOOK_INCLUDE_CARD`, `WEBHOOK_TIMEOUT_MS`, `WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_BACKOFF_SECONDS`, `WEBHOOK_POLL_SECONDS` |
 | Hardening | `ENFORCE_DEVICE_IP`, `TRUST_PROXY` |
@@ -175,7 +175,7 @@ database backends send them to the application log (without template data).
 
 ## 8. Devices: registering, directions, adding more
 
-A device is **registered** when it has a direction (`IN` or `OUT`). A serial number identifies the hardware but not its role or place, so someone names each new device once: with `set-device.js`, or from a frontend through the API (`GET /api/devices?unassigned=1`, then `PUT /api/devices/{serial}`). Only registered devices are served when `REGISTERED_ONLY=1`
+A device is **registered** when it has a direction (`IN` or `OUT`). A serial number identifies the hardware but not its role or place, so someone names each new device once: with `set-device.js`, or from a frontend through the API (`GET /api/devices?unassigned=1`, then `PUT /api/devices/{serial}`). Only registered devices are served (`REGISTERED_ONLY` is on automatically once one device is registered; `0` turns it off)
 (recommended in production); others are recorded, so you can see their serial, but ignored.
 
 ```bash
@@ -230,7 +230,7 @@ Stored per accepted verification (field names as in the files backend):
 { "sn": "TBS2262800817", "direction": "IN", "stateCode": 0, "state": "Check-In",
   "pin": "5", "time": "2026-11-27 12:32:43", "status": "0", "verify": "face", "workcode": "0" }
 ```
-- **`time`** is the device's local time (IST). DynamoDB keys are UTC, with the IST date kept as `work_date`.
+- **`time`** is the device's local time (`DEVICE_UTC_OFFSET`, default `+05:30` IST). DynamoDB keys are UTC, with the local date kept as `work_date`. The SQL views in `db/schema/` hard-code the zone: change them too if the devices are not on IST.
 - **`direction` / `state`** come from which device sent the punch (the devices do not send a usable status).
 - **`verify`**: `face` (device code 15), `card` (4), `password` (0), `fingerprint` (1).
 - **Duplicate window:** a punch by the same user on the same device within `DUPLICATE_PUNCH_SECONDS` (default 60) of a counted punch is not counted,
@@ -343,6 +343,9 @@ STORAGE=files node test/webhook.mjs     # webhooks: signing, retries, dead list,
 STORAGE=files node test/health.mjs      # /health and /api/health, including a storage failure                      (18 checks; 14 on databases)
 STORAGE=files node test/sync.mjs        # device sync (users + biodata returned), timeouts, refusals, per-poll and upload caps  (32 checks)
 STORAGE=files node test/changeid.mjs    # change a user's ID: copies user + faces + fingerprints, old ID removed last   (15 checks)
+STORAGE=files node test/hardening.mjs   # DEVICE_UTC_OFFSET, files-backend queue (ids, archive), batched duplicate rule  (10 checks)
+STORAGE=files node test/resend.mjs      # a command the device never answers is re-sent, then failed and its lock released  (22 checks)
+STORAGE=files node test/rawlog.mjs      # an unreadable punch line never blocks a device; raw log has no empty polls; templates kept on files  (12 checks)
 STORAGE=files node test/card.mjs        # a card added at one device reaches the other, never replaces an existing card   (3 checks)
 node test/webhookmode.mjs               # WEBHOOK=yes: no database used, warm-up, memory-only behaviour
 STORAGE=files node test/fingerprint.mjs # fingerprints in both device formats: read, copied, synced, enrollment trigger, overrides (15 checks)
@@ -365,7 +368,7 @@ backends, using local emulators (MySQL over TLS).
 | `storage/` | `files.js`, `dynamo.js`, `postgres.js`, `mysql.js`, `mongodb.js`, `index.js` (chooser), `common.js` |
 | `set-device.js`, `add-user.js`, `queue-cmd.js`, `access-config.js`, `migrate.js`, `backfill.js`, `lib-cli.js` | Command-line tools |
 | `config.json` | First devices' directions, duplicate window |
-| `db/schema/` | **One schema file per database**: `postgres.sql`, `mysql.sql`, `mongodb.js`, `dynamodb.json` + `dynamodb-create.mjs`, with a README that lists what is stored. `db/001..004` only upgrade an older PostgreSQL install |
+| `db/schema/` | **One schema file per database**: `postgres.sql`, `mysql.sql`, `mongodb.js`, `dynamodb.json` + `dynamodb-create.mjs`, with a README that lists what is stored. `db/001..005` only upgrade an older PostgreSQL install |
 | `infra/dynamodb.yaml` | DynamoDB tables, KMS key and two IAM policies (reference definition, not deployed) |
 | `test/` | End-to-end tests |
 | `docs/` | `api.md`, `deployment.md`, `storage.md`, `dynamodb-design.md` |
@@ -378,7 +381,7 @@ backends, using local emulators (MySQL over TLS).
 
 - **The device protocol is plain HTTP and its only identity is the serial number.** Anyone who can reach the device port and knows a registered
   serial can poll as that device and receive the commands queued for it (users and face templates), or submit fake punches. Layer the defences:
-  restrict the port to the site's public IP at the network edge; set `REGISTERED_ONLY=1`; optionally `ENFORCE_DEVICE_IP=1` (read the caveats in
+  restrict the port to the site's public IP at the network edge; keep `REGISTERED_ONLY` on (the default once a device is registered); optionally `ENFORCE_DEVICE_IP=1` (read the caveats in
   `docs/deployment.md` first).
 - **Face templates are biometric personal data.** They are stored separately (and, on DynamoDB, under their own KMS key) and the API returns
   them only from one explicit call. Back them up, decide how long to keep them, and do not log them (`RAW_LOG_BODY` blanks them but is for

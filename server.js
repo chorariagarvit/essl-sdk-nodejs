@@ -9,7 +9,8 @@ import { judge, toMs } from './dedupe.js';
 import { createStorage } from './storage/index.js';
 import { loadDeviceMap, ipOf } from './devices-env.js';
 import { createWebhook } from './webhook.js';
-import { toUtcIso, parseTemplateLine, webhookMode } from './storage/common.js';
+import { toUtcIso, parseTemplateLine, webhookMode, splitAttlogLine } from './storage/common.js';
+import { DEVICE_UTC_OFFSET } from './device-time.js';
 
 let WEBHOOK_MODE;
 try { WEBHOOK_MODE = webhookMode(); } catch (e) { console.error(e.message); process.exit(1); }       // WEBHOOK=yes: webhook-only, no database
@@ -21,6 +22,10 @@ const FP_COMMAND_PREFIX = process.env.FP_COMMAND_PREFIX || 'DATA FP';
 // What the device is told to upload by itself. Older fingerprint devices only push users and fingerprints when this includes EnrollUser ChgUser EnrollFP ChgFP.
 const HANDSHAKE_TRANSFLAG = process.env.HANDSHAKE_TRANSFLAG || 'TransData AttLog OpLog';
 const COMMANDS_PER_POLL = Math.max(1, Number(process.env.COMMANDS_PER_POLL || 50));
+// A command handed out with no answer within COMMAND_TIMEOUT_SECONDS (power or network lost, reply lost) is handed out again; after
+// COMMAND_MAX_ATTEMPTS unanswered deliveries it is marked failed. 0 switches this off (an unanswered command then stays "sent" forever).
+const COMMAND_TIMEOUT_SECONDS = Math.max(0, Number(process.env.COMMAND_TIMEOUT_SECONDS ?? 300) || 0);
+const COMMAND_MAX_ATTEMPTS = Math.max(1, Math.floor(Number(process.env.COMMAND_MAX_ATTEMPTS ?? 3)) || 3);
 const MAX_BODY_BYTES = Math.max(1, Number(process.env.MAX_BODY_MB || 8)) * 1024 * 1024;     // the largest real upload seen was 69 KB
 const CONFIG = (() => { try { return JSON.parse(readFileSync('config.json', 'utf8')); } catch { return { directions: {} }; } })();
 // Duplicate-punch window (seconds): same user + same device within this window of an accepted punch is not stored as a punch.
@@ -32,7 +37,10 @@ const isRegistered = sn => dirs.has(sn) || deviceMap.bySerial.has(sn);
 // Optional: refuse a DEVICES serial that connects from any other public IP (see docs/deployment.md before enabling: needs the real client IP)
 const ENFORCE_DEVICE_IP = process.env.ENFORCE_DEVICE_IP === '1', TRUST_PROXY = process.env.TRUST_PROXY === '1';
 const clientIp = req => ((TRUST_PROXY && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '').replace('::ffff:', '');
-const REGISTERED_ONLY = process.env.REGISTERED_ONLY === '1';             // 1 = ignore devices that have no direction yet
+// Unregistered devices are ignored (recorded in the raw log so you can see the serial, but not served) once ANY device is registered.
+// REGISTERED_ONLY=1 forces that on, REGISTERED_ONLY=0 forces it off. Without it nobody could post punches or poll commands just by knowing a serial.
+const REGISTERED_ENV = process.env.REGISTERED_ONLY;
+const registeredOnly = () => REGISTERED_ENV === '1' || (REGISTERED_ENV !== '0' && (dirs.size > 0 || deviceMap.list.length > 0));
 const storage = await createStorage();
 
 // Directions live with the device record (set with set-device.js); config.json only seeds devices that have none.
@@ -59,13 +67,21 @@ if (WEBHOOK_MODE && !hook.enabled) {                                  // without
 }
 // In webhook-only mode a restart loses what the receiver knew about each device's users and faces, so each device is asked once, when it
 // first connects, to upload them again. That upload is a re-load, not new enrolments: no user events for a couple of minutes.
-const warmed = new Set(), warmUntil = new Map();
+// The quiet period ends as soon as the device has answered all three queries (plus a few seconds for the data to land), not after a fixed 2 minutes,
+// so a real enrolment right after a restart is no longer swallowed for long. 2 minutes stays as the upper limit if the device never answers.
+const warmed = new Set(), warmUntil = new Map(), warmIds = new Map();     // warmIds: serial -> command ids still unanswered
+function warmAnswered(sn, id) {
+  const ids = warmIds.get(sn); if (!ids?.delete(String(id)) || ids.size) return;
+  warmUntil.set(sn, Math.min(warmUntil.get(sn) ?? 0, Date.now() + 5000));
+}
 async function warmUp(sn) {
   if (!WEBHOOK_MODE || warmed.has(sn)) return;
   warmed.add(sn); warmUntil.set(sn, Date.now() + 120000);
-  await storage.enqueue(sn, 'DATA QUERY USERINFO', 'warm:users', 'relay');
-  await storage.enqueue(sn, 'DATA QUERY BIODATA Type=9', 'warm:bio9', 'relay');
-  await storage.enqueue(sn, 'DATA QUERY BIODATA Type=1', 'warm:bio1', 'relay');
+  const ids = new Set();
+  for (const [cmd, key] of [['DATA QUERY USERINFO', 'warm:users'], ['DATA QUERY BIODATA Type=9', 'warm:bio9'], ['DATA QUERY BIODATA Type=1', 'warm:bio1']]) {
+    const id = await storage.enqueue(sn, cmd, key, 'relay'); if (id != null) ids.add(String(id));
+  }
+  warmIds.set(sn, ids);
   console.log(`webhook mode: asked ${sn} to upload its users and biodata (rebuilding what a restart forgot)`);
 }
 let devCache = { at: 0, list: {} };
@@ -81,8 +97,45 @@ async function announce(type, build) {
   catch (e) { console.error(`webhook: could not queue ${type}: ${e.message}`); }
 }
 
+// command.completed: only for commands that came through the API (not the relay's own housekeeping). returnCode null with status
+// "failed" means the device never answered (see resendUnanswered).
+async function announceCommand(sn, id) {
+  await announce('command.completed', async () => {
+    const c = await storage.getCommand(sn, id);
+    return c && c.source === 'api' ? { device: await deviceView(sn), command: { id: c.id, type: c.type, status: c.status, returnCode: c.returnCode,
+      ...(c.status === 'failed' && c.returnCode == null ? { error: 'no answer from the device' } : {}), unanswered: c.unanswered ?? 0,
+      reference: c.reference ?? null, queuedAt: c.queuedAt, doneAt: c.doneAt } } : null;
+  });
+}
+
+// Before a device is handed new work: what it was given earlier and never answered goes back in line (or, after the last attempt, fails).
+// Checked when the device polls, at most every 30 s per device: a device that is offline has nothing to re-send to.
+const lastResend = new Map(); let resendWarned = 0;
+async function resendUnanswered(sn) {
+  if (!COMMAND_TIMEOUT_SECONDS || !sn) return;
+  if (Date.now() - (lastResend.get(sn) ?? 0) < Math.min(30, COMMAND_TIMEOUT_SECONDS) * 1000) return;
+  lastResend.set(sn, Date.now());
+  let r;
+  try { r = await storage.requeueStale(sn, { timeoutSeconds: COMMAND_TIMEOUT_SECONDS, maxAttempts: COMMAND_MAX_ATTEMPTS }); }
+  catch (e) {          // never let this stop the device getting its commands (e.g. a database not yet upgraded with the unanswered column)
+    if (Date.now() - resendWarned > 3600000) { resendWarned = Date.now(); console.error(`QUEUE: cannot re-send unanswered commands (${e.message}). PostgreSQL / MySQL: run db/schema/<database>.sql again (or db/005_command_unanswered.sql) to add the unanswered column.`); }
+    return;
+  }
+  if (r.requeued.length) console.warn(`RESEND ${sn}: no answer within ${COMMAND_TIMEOUT_SECONDS}s to ${r.requeued.map(id => `C:${id}`).join(' ')}: handing out again`);
+  for (const id of r.failed) {
+    console.error(`GAVE UP ${sn}: C:${id} handed out ${COMMAND_MAX_ATTEMPTS} times with no answer: marked failed`);
+    warmAnswered(sn, id);
+    await announceCommand(sn, id);
+  }
+}
+
 // Enrollment photos (USERPIC / BIOPHOTO) are never used here, so they are not stored: keep the line, drop the base64 image.
+// Templates are passed on whole: the files backend keeps them in data/raw.jsonl (the complete record, next to data/templates.json);
+// the database backends log metadata only and redact templates themselves (RAW_LOG_BODY=1).
 const redactPhotos = body => body.replace(/^((?:USERPIC|BIOPHOTO)\b[^\n]*?\bContent=)[^\t\n]*/gm, (_, head) => `${head}<redacted>`);
+// A command poll with nothing in it is most of the traffic (a device polls every few seconds) and says nothing a device record does not:
+// not written to the raw log unless RAW_LOG_POLLS=1.
+const RAW_LOG_POLLS = process.env.RAW_LOG_POLLS === '1';
 
 // Throttle device bookkeeping: devices poll every few seconds, a write per poll is wasteful on a database.
 const lastTouch = new Map();
@@ -194,7 +247,7 @@ async function recordUpload(sn, table, body) {
 }
 
 // --- add-only relay: anything one device has and another lacks is queued for the other. Never overwrites existing templates. ---
-const targetsOf = async fromSn => Object.keys(await storage.listDevices()).filter(sn => sn !== fromSn && (!REGISTERED_ONLY || isRegistered(sn)));
+const targetsOf = async fromSn => Object.keys(await storage.listDevices()).filter(sn => sn !== fromSn && (!registeredOnly() || isRegistered(sn)));
 
 async function relayPair(inv, fromSn, toSn, gone = new Set()) {
   const from = inv[fromSn], to = inv[toSn] ?? { users: {}, bio: {} };
@@ -230,18 +283,22 @@ async function seedDevice(toSn) {
   if (process.env.RELAY === 'off' || seeded.has(toSn)) return;
   seeded.add(toSn);
   const inv = await storage.getInventory(), gone = await storage.deletedPins();
-  for (const fromSn of Object.keys(inv).filter(sn => sn !== toSn && (!REGISTERED_ONLY || isRegistered(sn)))) await relayPair(inv, fromSn, toSn, gone);
+  for (const fromSn of Object.keys(inv).filter(sn => sn !== toSn && (!registeredOnly() || isRegistered(sn)))) await relayPair(inv, fromSn, toSn, gone);
 }
 
 // ATTLOG line: PIN \t YYYY-MM-DD HH:MM:SS \t Status \t Verify \t Workcode \t ...
 const VERIFY = { 0: 'password', 1: 'fingerprint', 2: 'card', 4: 'card', 15: 'face' }; // 4 = RF card per SDK manual
 // SDK attendance status: 0 Check-In, 1 Check-Out. The devices do not send a usable status (255 / 0), so derive it from which device it is.
 const STATE = { IN: { stateCode: 0, state: 'Check-In' }, OUT: { stateCode: 1, state: 'Check-Out' } };
+// -> the punches, plus the lines that are not punches (logged and skipped; they stay in the raw log).
 function parseAttlog(sn, body) {
-  return body.split('\n').map(l => l.trim()).filter(Boolean).map(l => {
-    const [pin, time, status, verify, workcode] = l.split('\t');
-    return { sn, direction: directionOf(sn), ...(STATE[directionOf(sn)] ?? {}), pin, time, status, verify: VERIFY[verify] ?? verify, workcode };
-  });
+  const punches = [], skipped = [];
+  for (const l of body.split('\n').map(x => x.trim()).filter(Boolean)) {
+    const f = splitAttlogLine(l);
+    if (!f) { skipped.push(l); continue; }
+    punches.push({ sn, direction: directionOf(sn), ...(STATE[directionOf(sn)] ?? {}), pin: f.pin, time: f.time, status: f.status, verify: VERIFY[f.verify] ?? f.verify, workcode: f.workcode });
+  }
+  return { punches, skipped };
 }
 
 // --- health ---
@@ -278,14 +335,14 @@ const server = http.createServer((req, res) => {
     if ((req.method === 'GET' || req.method === 'HEAD') && /^\/health\/?$/.test(url.pathname)) return publicHealth(req, res);
     try {
       // Raw capture of everything first: lets us see what these firmwares actually send.
-      await storage.logRaw({ t: new Date().toISOString(), ip: req.socket.remoteAddress, method: req.method, url: req.url, headers: req.headers, body: redactPhotos(body) });
+      if (RAW_LOG_POLLS || !(path.endsWith('/getrequest') && !body)) await storage.logRaw({ t: new Date().toISOString(), ip: req.socket.remoteAddress, method: req.method, url: req.url, headers: req.headers, body: redactPhotos(body) });
       const ip = clientIp(req), want = deviceMap.bySerial.get(q.SN);
       if (ENFORCE_DEVICE_IP && want && ipOf(want.address) !== ip) {      // right serial, wrong public IP: ignore, record nothing
         console.log(`IGNORED ${q.SN} from ${ip}: DEVICES says ${ipOf(want.address)}`);
         return send('OK');
       }
       await touchDevice(q.SN, ip, q.INFO);
-      if (REGISTERED_ONLY && q.SN && !isRegistered(q.SN)) {        // unknown device: recorded (so you can see its serial) but not served
+      if (registeredOnly() && q.SN && !isRegistered(q.SN)) {        // unknown device: recorded (so you can see its serial) but not served
         console.log(`IGNORED unregistered device ${q.SN} (register it with set-device.js)`);
         return send('OK');
       }
@@ -303,11 +360,19 @@ const server = http.createServer((req, res) => {
         if (['OPERLOG', 'BIODATA'].includes(table)) await recordUpload(q.SN, table, body);
         if (table === 'ATTLOG') {
           // oldest first, so a batch of backlog is judged in time order
-          for (const p of parseAttlog(q.SN, body).sort((a, b) => a.time.localeCompare(b.time))) {
-            const w = DUP_SECONDS * 1000, t = toMs(p);
-            const r = judge(p, await storage.punchTimesNear(p.sn, p.pin, t - w, t + w), DUP_SECONDS);
+          const { punches, skipped } = parseAttlog(q.SN, body);
+          for (const l of skipped) console.warn(`SKIPPED unreadable ATTLOG line from ${q.SN}: ${JSON.stringify(l.slice(0, 120))}`);
+          const batch = punches.sort((a, b) => a.time.localeCompare(b.time));
+          const w = DUP_SECONDS * 1000, span = new Map(), near = new Map();           // one storage read per user for the whole upload, not one per punch
+          for (const p of batch) { const t = toMs(p), s0 = span.get(p.pin); span.set(p.pin, s0 ? [Math.min(s0[0], t), Math.max(s0[1], t)] : [t, t]); }
+          for (const p of batch) {
+            const t = toMs(p);
+            if (!near.has(p.pin)) { const [lo, hi] = span.get(p.pin); near.set(p.pin, await storage.punchTimesNear(p.sn, p.pin, lo - w, hi + w)); }
+            const times = near.get(p.pin);
+            const r = judge(p, times, DUP_SECONDS);
             if (r.ok) {
               if (await storage.addPunch(p)) {
+                times.push(t);
                 console.log('PUNCH', p);
                 await announce('punch.created', async () => ({ device: await deviceView(p.sn), punch: {
                   employeePin: p.pin, time: p.time, timeUtc: toUtcIso(p.time), direction: p.direction, state: p.state ?? null, stateCode: p.stateCode ?? null,
@@ -321,6 +386,7 @@ const server = http.createServer((req, res) => {
         return send(`OK: ${lines}`);
       }
       if (path.endsWith('/getrequest')) {
+        await resendUnanswered(q.SN);
         const pending = await storage.claimPending(q.SN, COMMANDS_PER_POLL);
         if (!pending.length) return send('OK');
         console.log(`SEND ${q.SN}:`, pending.map(c => `C:${c.id}`).join(' '));
@@ -331,12 +397,9 @@ const server = http.createServer((req, res) => {
         for (const line of body.split('\n').map(l => l.trim()).filter(Boolean)) {
           const r = Object.fromEntries(new URLSearchParams(line));
           const matched = await storage.reportResult(q.SN, r.ID, r.Return);
+          warmAnswered(q.SN, r.ID);
           console.log(`RESULT ${q.SN}: ID=${r.ID} Return=${r.Return} ${r.CMD || ''}`);
-          // only commands that came through the API are reported to the HRMS (not the relay's own housekeeping)
-          if (matched) await announce('command.completed', async () => {
-            const c = await storage.getCommand(q.SN, r.ID);
-            return c && c.source === 'api' ? { device: await deviceView(q.SN), command: { id: c.id, type: c.type, status: c.status, returnCode: c.returnCode, reference: c.reference ?? null, queuedAt: c.queuedAt, doneAt: c.doneAt } } : null;
-          });
+          if (matched) await announceCommand(q.SN, r.ID);
         }
         return send('OK');
       }
@@ -354,7 +417,7 @@ hook.start();
 const api = startApi({ storage, deviceMap, webhook: hook,
   serverInfo: () => ({ mode: WEBHOOK_MODE ? 'webhook-only (no database)' : 'database', version: JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version, backend: storage.name,
     uptimeSeconds: Math.round((Date.now() - STARTED_AT) / 1000), relay: process.env.RELAY === 'off' ? 'off' : 'on',
-    duplicateWindowSeconds: DUP_SECONDS, registeredOnly: REGISTERED_ONLY, deviceIpEnforced: ENFORCE_DEVICE_IP }),
+    duplicateWindowSeconds: DUP_SECONDS, deviceUtcOffset: DEVICE_UTC_OFFSET, commandTimeoutSeconds: COMMAND_TIMEOUT_SECONDS, commandMaxAttempts: COMMAND_MAX_ATTEMPTS, registeredOnly: registeredOnly(), deviceIpEnforced: ENFORCE_DEVICE_IP }),
   registered: () => [...new Set([...dirs.keys(), ...deviceMap.bySerial.keys()])],
   onDeviceChanged: (sn, { direction }) => { if (direction) dirs.set(sn, direction); } });          // a name/direction set through the API applies at once
 const shutdown = () => { hook.stop(); api?.close(); server.close(() => storage.close().finally(() => process.exit(0))); setTimeout(() => process.exit(0), 3000).unref(); };

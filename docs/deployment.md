@@ -51,7 +51,7 @@ Both are implemented and tested. This guide assumes DynamoDB; Aurora differences
 | `Dockerfile`, `.dockerignore` | Container image (`node:lts-alpine`, non-root) |
 | `infra/dynamodb.yaml` | Definition of the 5 DynamoDB tables, KMS key and two IAM policies (reference; not deployed) |
 | `db/schema/` | One schema file per database: `postgres.sql`, `mysql.sql`, `mongodb.js`, `dynamodb.json` + `dynamodb-create.mjs`, and a README (see `db/schema/README.md`) |
-| `db/001..004_*.sql` | Upgrade scripts for an older PostgreSQL install only |
+| `db/001..005_*.sql` | Upgrade scripts for an older PostgreSQL install only |
 | `test/e2e.mjs` | End-to-end test (21 checks) |
 | `api.js` | Management API (users, templates), see `docs/api.md` |
 | `docs/` | `storage.md`, `api.md`, `dynamodb-design.md`, this file |
@@ -69,11 +69,12 @@ All settings are environment variables (see `.env.example`). Never put AWS keys 
 | `AWS_REGION` | none | Required for DynamoDB |
 | `DYNAMODB_TABLE_PREFIX` | `essl` | Tables are `<prefix>-punches`, `-devices`, `-device-users`, `-command-queue`, `-face-templates` |
 | `DATABASE_URL`, `PGSSLMODE` | none | Aurora only. Use `PGSSLMODE=require` |
-| `REGISTERED_ONLY` | `0` | `1` = devices with no direction are recorded but ignored and sent nothing. **Set to 1 in production.** |
+| `REGISTERED_ONLY` | auto | Devices with no direction are recorded but ignored and sent nothing. Default: **on as soon as any device is registered** (in `DEVICES`, `config.json` or by `set-device.js`), off on an empty install. `1` forces it on, `0` forces it off. |
+| `DEVICE_UTC_OFFSET` | `+05:30` | Time zone of the devices' clocks (`+HH:MM` / `-HH:MM`). They send local time with no zone, so a wrong value shifts every punch. An invalid value stops the receiver. Set it before the first punch is stored: it is not applied to rows already saved. |
 | `DUPLICATE_PUNCH_SECONDS` | `60` (config.json) | Same user + same device within this window is not counted |
 | `RELAY` | on | `off` stops copying users/faces between devices |
 | `DIRECTION_REFRESH_SECONDS` | `60` | How often device directions are re-read from storage |
-| `QUEUE_RETENTION_DAYS` | `30` | How long finished commands are kept (DynamoDB TTL) |
+| `QUEUE_RETENTION_DAYS` | `30` | How long finished commands are kept (DynamoDB TTL, MongoDB, and the files backend, which moves older ones to `queue-archive.jsonl`) |
 | `DEVICES` | none | JSON array of the devices this deployment manages: `{address, serial, name?, direction?}`. A public IP needs `ip:port`; a local IP needs no port. See `.env.example` |
 | `ENFORCE_DEVICE_IP`, `TRUST_PROXY` | off | `1` makes the receiver ignore a `DEVICES` serial that connects from a different public IP. Needs the true client IP: see section 6 |
 | `WEBHOOK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_EVENTS`, `WEBHOOK_TIMEOUT_MS`, `WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_BACKOFF_SECONDS`, `WEBHOOK_POLL_SECONDS` | off | Webhook to the HRMS (docs/webhooks.md). Needs a URL and a secret of 16+ characters; keep the secret in a secret store |
@@ -81,8 +82,11 @@ All settings are environment variables (see `.env.example`). Never put AWS keys 
 | `MONGODB_URI`, `MONGODB_DB` | none | MongoDB backend only |
 | `MYSQL_URL`, `MYSQL_SSL`, `MYSQL_POOL_MAX` | none | MySQL backend only. Use `MYSQL_SSL=require` |
 | `COMMANDS_PER_POLL` | 50 | Most commands handed to a device in one poll (a device answered 60; the eSSL web software uses 20) |
+| `COMMAND_TIMEOUT_SECONDS` | 300 | A command handed out with no answer for this long is handed out again. `0` switches re-sending off |
+| `COMMAND_MAX_ATTEMPTS` | 3 | Unanswered deliveries before the command is marked `failed` (no return code) and `command.completed` is sent. PostgreSQL / MySQL need the `unanswered` column: re-run the schema file (or `db/005_command_unanswered.sql`) on an existing database |
 | `MAX_BODY_MB` | 8 | Largest request accepted on the device port; bigger gets HTTP 413 (real uploads are under 100 KB) |
 | `RAW_LOG_BODY` | off | `1` adds request bodies (face templates redacted) to the application log. Debug only. |
+| `RAW_LOG_POLLS` | off | `1` also writes empty command polls to the raw log (files backend: `data/raw.jsonl`). Off, they are skipped: they are most of the traffic and carry nothing. |
 | `DYNAMODB_ENDPOINT` | none | Local emulators only. Never set in AWS. |
 
 Directions: `config.json` seeds the two existing devices (`TBS2262800817` = IN, `TBS2262800809` = OUT). After first start the
@@ -217,7 +221,7 @@ the HRMS must verify the signature and ignore an event id it has already handled
 
 Things the HRMS side must handle:
 - `employee_pin` is the **device user ID**, not an HRMS employee ID. The HRMS maps it.
-- Sort keys are **UTC**; `work_date` is the **IST** calendar date. Convert before showing times (+05:30).
+- Sort keys are **UTC**; `work_date` is the **IST** calendar date. Convert before showing times (the `DEVICE_UTC_OFFSET` zone, +05:30 by default).
 - Each item carries `direction` (IN/OUT) and `state` (Check-In/Check-Out). Pairing IN and OUT into a daily record, night shifts and
   missed punches are HRMS logic; the receiver only stores counted punches (60-second duplicate rule already applied).
 - Punches rejected as duplicates are not in the table (on the database backends they go to the application log).

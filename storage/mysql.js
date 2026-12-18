@@ -2,6 +2,7 @@
 // Env: MYSQL_URL (e.g. mysql://user:pass@host:3306/essl_attendance), MYSQL_POOL_MAX (5), MYSQL_SSL=require for Aurora/RDS.
 // All times are stored and compared in UTC; every connection is switched to UTC, and dates cross the driver as UTC.
 import { parseInfo, VERIFY_CODE, redactTemplates, parseTemplateLine } from './common.js';
+import { deviceDate } from '../device-time.js';
 
 const DUP = 1062;                                         // MySQL "duplicate entry" error number
 
@@ -66,7 +67,7 @@ export async function createMysqlStorage() {
       try {
         await q(`INSERT INTO punches (serial_number, user_pin, punched_at, direction, state_code, state, verify_method, verify_code, device_status, workcode)
                  VALUES (?,?,?,?,?,?,?,?,?,?)`,
-          [p.sn, p.pin, new Date(p.time.replace(' ', 'T') + '+05:30'), p.direction || 'UNKNOWN', p.stateCode ?? null, p.state ?? null, p.verify ?? null,
+          [p.sn, p.pin, deviceDate(p.time), p.direction || 'UNKNOWN', p.stateCode ?? null, p.state ?? null, p.verify ?? null,
            VERIFY_CODE[p.verify] ?? null, Number.isFinite(Number(p.status)) ? Number(p.status) : null, p.workcode ?? null]);
         return true;
       } catch (e) { if (e.errno === DUP) return false; throw e; }
@@ -127,6 +128,24 @@ export async function createMysqlStorage() {
         return rows.map(r => ({ id: Number(r.id), cmd: r.command }));
       } catch (e) { await c.rollback(); throw e; } finally { c.release(); }
     },
+    // A command handed out more than timeoutSeconds ago with no answer (the device lost power or network, or the reply was lost) goes back to
+    // pending and is handed out again; after maxAttempts unanswered deliveries it is marked failed with no return code. Either way its
+    // "already in flight" lock is released when it fails, so the same action can be queued again. Every command this app sends is safe to run twice.
+    // Needs the unanswered column (db/schema/mysql.sql; an older install: see db/schema/README.md).
+    // -> { requeued: [ids], failed: [ids] }
+    async requeueStale(sn, { timeoutSeconds, maxAttempts }) {
+      const c = await pool.getConnection(), out = { requeued: [], failed: [] };
+      try {
+        await c.beginTransaction();
+        const [rows] = await c.query("SELECT id, unanswered FROM command_queue WHERE serial_number = ? AND status = 'sent' AND sent_at < ? FOR UPDATE SKIP LOCKED",
+          [sn, new Date(Date.now() - timeoutSeconds * 1000)]);
+        for (const r of rows) (r.unanswered + 1 >= maxAttempts ? out.failed : out.requeued).push(Number(r.id));
+        if (out.failed.length) await c.query("UPDATE command_queue SET status = 'failed', unanswered = unanswered + 1, done_at = ?, open_key = NULL WHERE id IN (?)", [new Date(), out.failed]);
+        if (out.requeued.length) await c.query("UPDATE command_queue SET status = 'pending', unanswered = unanswered + 1, sent_at = NULL WHERE id IN (?)", [out.requeued]);
+        await c.commit();
+        return out;
+      } catch (e) { await c.rollback(); throw e; } finally { c.release(); }
+    },
     async reportResult(sn, id, returnCode) {
       const code = Number(returnCode);
       const r = await q(`UPDATE command_queue SET status = ?, return_code = ?, done_at = ?, open_key = NULL WHERE serial_number = ? AND id = ?`,
@@ -136,7 +155,7 @@ export async function createMysqlStorage() {
     async getCommand(sn, id) {
       const c = (await q('SELECT * FROM command_queue WHERE serial_number = ? AND id = ?', [sn, Number(id)]))[0];
       return c && { id: Number(c.id), status: c.status, returnCode: c.return_code, queuedAt: c.queued_at?.toISOString(), doneAt: c.done_at?.toISOString() ?? null,
-        type: c.command.split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null };
+        type: c.command.split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null, unanswered: c.unanswered ?? 0 };
     },
 
     // Deleted-user markers: stop the relay re-adding a user that was just removed (auto-expire).

@@ -11,7 +11,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
 # App code. data/ (punches, face templates, queue) is NEVER copied in: mount it as a volume (files backend only).
-COPY --chown=node:node server.js api.js webhook.js devices-env.js dedupe.js lib-cli.js add-user.js queue-cmd.js set-device.js access-config.js migrate.js backfill.js config.json ./
+COPY --chown=node:node server.js api.js webhook.js devices-env.js dedupe.js device-time.js lib-cli.js add-user.js queue-cmd.js set-device.js access-config.js migrate.js backfill.js config.json ./
 COPY --chown=node:node storage ./storage
 
 # Writable state directory owned by the non-root user (0700: it holds biometric data when STORAGE=files)

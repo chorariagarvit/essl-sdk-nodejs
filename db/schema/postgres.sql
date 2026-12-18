@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS attendance.devices (
 );
 
 -- Punches (one row per accepted verification) --------------------------------------------
--- Device timestamps are local IST (+05:30) with no zone on the wire; stored as timestamptz.
+-- Device timestamps are local time with no zone on the wire (DEVICE_UTC_OFFSET, default +05:30 IST); stored as timestamptz (UTC).
 CREATE TABLE IF NOT EXISTS attendance.punches (
     id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, -- monotonic: use as a sync cursor
     serial_number  text        NOT NULL REFERENCES attendance.devices (serial_number),
@@ -83,12 +83,15 @@ CREATE TABLE IF NOT EXISTS attendance.command_queue (
     source         text        NOT NULL DEFAULT 'manual',           -- manual / relay
     status         text        NOT NULL DEFAULT 'pending'
                                CHECK (status IN ('pending', 'sent', 'done', 'failed')),
-    return_code    integer,                                         -- 0 = ok, -1004 = unsupported
+    return_code    integer,                                         -- 0 = ok, -1004 = unsupported; NULL on a failed command = the device never answered
+    unanswered     integer     NOT NULL DEFAULT 0,                  -- times it was handed out with no answer (re-sent until COMMAND_MAX_ATTEMPTS)
     queued_at      timestamptz NOT NULL DEFAULT now(),
     sent_at        timestamptz,
     done_at        timestamptz,
     reference      text                                             -- the caller's own id for the request (returned in the status call and the webhook)
 );
+-- (an install made before this column existed gets it when this file is run again)
+ALTER TABLE attendance.command_queue ADD COLUMN IF NOT EXISTS unanswered integer NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS command_queue_poll_idx ON attendance.command_queue (serial_number, status);
 -- Never queue the same thing twice while it is still in flight:
 CREATE UNIQUE INDEX IF NOT EXISTS command_queue_inflight_uq
@@ -133,6 +136,8 @@ CREATE TABLE IF NOT EXISTS attendance.webhook_events (
 CREATE INDEX IF NOT EXISTS webhook_events_due ON attendance.webhook_events (next_attempt_at) WHERE status = 'pending';
 
 -- Views for the HRMS (read-only, no biometric data) -------------------------------------
+-- The zone below ('Asia/Kolkata') must match the receiver's DEVICE_UTC_OFFSET (default +05:30). If the devices run in another zone,
+-- change it in both views to that zone's name (e.g. 'Asia/Dubai'). The *_ist column names are kept as they are, so HRMS queries keep working.
 CREATE OR REPLACE VIEW attendance.v_punches AS
 SELECT p.id,
        p.user_pin                                  AS employee_code,
@@ -146,7 +151,7 @@ SELECT p.id,
 FROM attendance.punches p
 JOIN attendance.devices d USING (serial_number);
 
--- First IN and last OUT per employee per IST calendar day (simple daily summary).
+-- First IN and last OUT per employee per local calendar day (simple daily summary).
 CREATE OR REPLACE VIEW attendance.v_daily_attendance AS
 SELECT p.user_pin                                              AS employee_code,
        (p.punched_at AT TIME ZONE 'Asia/Kolkata')::date        AS work_date,

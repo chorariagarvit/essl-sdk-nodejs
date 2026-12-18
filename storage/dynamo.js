@@ -139,6 +139,30 @@ export async function createDynamoStorage() {
       }
       return claimed;
     },
+    // A command handed out more than timeoutSeconds ago with no answer (the device lost power or network, or the reply was lost) goes back to
+    // pending and is handed out again; after maxAttempts unanswered deliveries it is marked failed with no return code. Either way its
+    // "already in flight" lock is released when it fails, so the same action can be queued again. Every command this app sends is safe to run twice.
+    // -> { requeued: [ids], failed: [ids] }
+    async requeueStale(sn, { timeoutSeconds, maxAttempts }) {
+      const out = { requeued: [], failed: [] }, t = Math.floor(Date.now() / 1000), retention = Number(process.env.QUEUE_RETENTION_DAYS || 30) * 86400;
+      const r = await db.send(new QueryCommand({ TableName: T.queue, IndexName: 'open_commands',
+        KeyConditionExpression: 'open_serial = :s', FilterExpression: '#st = :sent AND sent_at < :cut',
+        ExpressionAttributeNames: { '#st': 'status' }, ExpressionAttributeValues: { ':s': sn, ':sent': 'sent', ':cut': new Date(Date.now() - timeoutSeconds * 1000).toISOString() } }));
+      for (const c of r.Items || []) {
+        const fail = (c.unanswered || 0) + 1 >= maxAttempts;
+        try {
+          // only if nobody (another instance, or the device's late answer) changed it since it was read
+          await db.send(new UpdateCommand({ TableName: T.queue, Key: { serial_number: sn, cmd_id: c.cmd_id },
+            UpdateExpression: fail ? 'SET #st = :f, done_at = :n, expires_at = :x, unanswered = if_not_exists(unanswered, :zero) + :one REMOVE open_serial'
+                                   : 'SET #st = :p, unanswered = if_not_exists(unanswered, :zero) + :one REMOVE sent_at',
+            ConditionExpression: '#st = :sent AND sent_at = :at', ExpressionAttributeNames: { '#st': 'status' },
+            ExpressionAttributeValues: { ':sent': 'sent', ':at': c.sent_at, ':zero': 0, ':one': 1, ...(fail ? { ':f': 'failed', ':n': now(), ':x': t + retention } : { ':p': 'pending' }) } }));
+        } catch (e) { if (failedCond(e)) continue; throw e; }
+        if (fail && c.dedupe_key) await db.send(new DeleteCommand({ TableName: T.queue, Key: { serial_number: sn, cmd_id: `KEY#${c.dedupe_key}` } }));
+        (fail ? out.failed : out.requeued).push(Number(c.cmd_id));
+      }
+      return out;
+    },
     async reportResult(sn, id, returnCode) {
       const cmdId = pad(id), code = Number(returnCode);
       const t = Math.floor(Date.now() / 1000), retention = Number(process.env.QUEUE_RETENTION_DAYS || 30) * 86400;
@@ -147,15 +171,15 @@ export async function createDynamoStorage() {
           UpdateExpression: 'SET #st = :s, return_code = :c, done_at = :n, expires_at = :x REMOVE open_serial',
           ConditionExpression: 'attribute_exists(cmd_id)', ExpressionAttributeNames: { '#st': 'status' },
           ExpressionAttributeValues: { ':s': code === 0 ? 'done' : 'failed', ':c': Number.isFinite(code) ? code : -1, ':n': now(), ':x': t + retention }, ReturnValues: 'ALL_OLD' }));
-        const key = r.Attributes?.dedupe_key;
-        if (key) await db.send(new DeleteCommand({ TableName: T.queue, Key: { serial_number: sn, cmd_id: `KEY#${key}` } }));
+        const key = r.Attributes?.open_serial ? r.Attributes.dedupe_key : null;      // still open: its lock is ours to release (a late answer to a
+        if (key) await db.send(new DeleteCommand({ TableName: T.queue, Key: { serial_number: sn, cmd_id: `KEY#${key}` } }));   // command given up on may not free a newer one's)
         return true;
       } catch (e) { if (failedCond(e)) return false; throw e; }
     },
 
     async getCommand(sn, id) {
       const c = (await db.send(new GetCommand({ TableName: T.queue, Key: { serial_number: sn, cmd_id: pad(id) } }))).Item;
-      return c && { id: Number(id), status: c.status, returnCode: c.return_code ?? null, queuedAt: c.queued_at, doneAt: c.done_at ?? null, type: String(c.command).split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null };
+      return c && { id: Number(id), status: c.status, returnCode: c.return_code ?? null, queuedAt: c.queued_at, doneAt: c.done_at ?? null, type: String(c.command).split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null, unanswered: c.unanswered ?? 0 };
     },
 
     // Deleted-user markers, kept in the command-queue table under a reserved key (its TTL attribute expires them): stop the

@@ -51,10 +51,12 @@ number (`changes.card.from` / `.to`) to `user.updated`. Leave it off unless the 
 { "id": "a41c...", "type": "command.completed", "createdAt": "2026-11-27T04:31:09.004Z",
   "data": {
     "device":  { "serial": "TBS2262800817", "name": "Main gate entry", "direction": "IN", "address": "203.0.113.5:4370" },
-    "command": { "id": 42, "type": "DATA UPDATE USERINFO", "status": "done", "returnCode": 0,
+    "command": { "id": 42, "type": "DATA UPDATE USERINFO", "status": "done", "returnCode": 0, "unanswered": 0,
                  "reference": "hrms-req-001", "queuedAt": "2026-11-27T04:31:05.1Z", "doneAt": "2026-11-27T04:31:09.0Z" } } }
 ```
-- `status` is `done` (return code 0) or `failed` (a device refusal such as `-1004`, "not supported").
+- `status` is `done` (return code 0) or `failed`: either a device refusal (`returnCode` such as `-1004`, "not supported"), or
+  `returnCode: null` with `"error": "no answer from the device"` when the device took the command `COMMAND_MAX_ATTEMPTS` times and never answered.
+  The HRMS can simply call the API again for that one. `unanswered` counts the deliveries that got no answer before the result.
 - `reference` is the value the HRMS passed in the API call (`"reference": "hrms-req-001"` in the body, or `?reference=` on DELETE). It lets the HRMS match
   the result to its own request without remembering command ids. Up to 64 printable characters.
 - The command text is **not** sent (it can contain a device password). `type` names the kind of command.

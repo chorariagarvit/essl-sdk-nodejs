@@ -2,6 +2,7 @@
 // Env: MONGODB_URI (e.g. mongodb://user:pass@host:27017/?replicaSet=rs0), MONGODB_DB (default "essl_attendance").
 // Collections: devices, punches, device_users, face_templates, command_queue, counters, deleted_users. Indexes are created on start.
 import { parseInfo, VERIFY_CODE, redactTemplates } from './common.js';
+import { deviceDate } from '../device-time.js';
 
 export async function createMongoStorage() {
   const { MongoClient } = await import('mongodb');
@@ -64,7 +65,7 @@ export async function createMongoStorage() {
       await C.devices.updateOne(dev(p.sn), { $setOnInsert: { created_at: new Date() } }, { upsert: true });
       try {
         await C.punches.insertOne({
-          sn: p.sn, pin: p.pin, punched_at: new Date(p.time.replace(' ', 'T') + '+05:30'), time_ist: p.time, work_date: p.time.slice(0, 10),
+          sn: p.sn, pin: p.pin, punched_at: deviceDate(p.time), time_ist: p.time, work_date: p.time.slice(0, 10),
           direction: p.direction || 'UNKNOWN', state: p.state ?? null, state_code: p.stateCode ?? null, verify_method: p.verify ?? null,
           verify_code: VERIFY_CODE[p.verify] ?? null, device_status: Number.isFinite(Number(p.status)) ? Number(p.status) : null,
           workcode: p.workcode ?? null, received_at: new Date() });
@@ -115,6 +116,24 @@ export async function createMongoStorage() {
       }
       return out;
     },
+    // A command handed out more than timeoutSeconds ago with no answer (the device lost power or network, or the reply was lost) goes back to
+    // pending and is handed out again; after maxAttempts unanswered deliveries it is marked failed with no return code. Either way its
+    // "already in flight" lock is released when it fails, so the same action can be queued again. Every command this app sends is safe to run twice.
+    // -> { requeued: [ids], failed: [ids] }
+    async requeueStale(sn, { timeoutSeconds, maxAttempts }) {
+      const out = { requeued: [], failed: [] }, keep = Number(process.env.QUEUE_RETENTION_DAYS || 30) * 86400000;
+      const stale = await C.command_queue.find({ sn, status: 'sent', sent_at: { $lt: new Date(Date.now() - timeoutSeconds * 1000) } }, { projection: { id: 1, sent_at: 1, unanswered: 1 } }).toArray();
+      for (const c of stale) {
+        const fail = (c.unanswered || 0) + 1 >= maxAttempts;
+        const update = fail
+          ? { $set: { status: 'failed', done_at: new Date(), expires_at: new Date(Date.now() + keep) }, $inc: { unanswered: 1 }, $unset: { open_key: '' } }
+          : { $set: { status: 'pending' }, $inc: { unanswered: 1 }, $unset: { sent_at: '' } };
+        // only if nobody (another instance, or the device's late answer) changed it since it was read
+        const r = await C.command_queue.updateOne({ _id: c._id, status: 'sent', sent_at: c.sent_at }, update);
+        if (r.modifiedCount) (fail ? out.failed : out.requeued).push(c.id);
+      }
+      return out;
+    },
     async reportResult(sn, id, returnCode) {
       const code = Number(returnCode), keep = Number(process.env.QUEUE_RETENTION_DAYS || 30) * 86400000;
       const r = await C.command_queue.updateOne({ sn, id: Number(id) }, {
@@ -124,7 +143,7 @@ export async function createMongoStorage() {
     },
     async getCommand(sn, id) {
       const c = await C.command_queue.findOne({ sn, id: Number(id) });
-      return c && { id: c.id, status: c.status, returnCode: c.return_code ?? null, queuedAt: c.queued_at?.toISOString(), doneAt: c.done_at?.toISOString() ?? null, type: c.cmd.split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null };
+      return c && { id: c.id, status: c.status, returnCode: c.return_code ?? null, queuedAt: c.queued_at?.toISOString(), doneAt: c.done_at?.toISOString() ?? null, type: c.cmd.split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null, unanswered: c.unanswered ?? 0 };
     },
 
     // Deleted-user markers: stop the relay re-adding a user that was just removed (auto-expire).

@@ -5,7 +5,7 @@ The receiver reads `STORAGE` (default `files`). Everything else (relay, duplicat
 | STORAGE | Where data lives | Needs |
 |---|---|---|
 | `files` | `./data` (JSON/JSONL) | nothing. One process only. Use a volume in Docker. |
-| `postgres` | Aurora PostgreSQL | `DATABASE_URL`, schema: `db/schema/postgres.sql` (one file; `db/002`..`004` only upgrade an older install) |
+| `postgres` | Aurora PostgreSQL | `DATABASE_URL`, schema: `db/schema/postgres.sql` (one file; `db/002`..`005` only upgrade an older install) |
 | `mysql` | MySQL 8 / Aurora MySQL | `MYSQL_URL`, `MYSQL_SSL=require` (needed for `caching_sha2_password` users). Schema: `db/schema/mysql.sql` (creates the database if missing, re-runnable) |
 | `mongodb` | MongoDB 6+ | `MONGODB_URI`, optional `MONGODB_DB` (default `essl_attendance`). Indexes and collections are created on start |
 | `dynamodb` | DynamoDB | `AWS_REGION`, tables from `infra/dynamodb.yaml`, role with `essl-receiver-rw`. `DYNAMODB_TABLE_PREFIX` if not `essl` |
@@ -22,7 +22,7 @@ Copies devices, users, face templates, counted punches. Not copied: command hist
 ## Adding a device
 Point it at the receiver. It appears in `--list` with no direction. Run `set-device.js` with its serial; within a minute
 the receiver treats it as registered and, once, queues all existing users and faces for it (add-only).
-With `REGISTERED_ONLY=1`, devices without a direction are recorded but ignored and never sent data.
+Once any device is registered (or with `REGISTERED_ONLY=1`), devices without a direction are recorded but ignored and never sent data. `REGISTERED_ONLY=0` turns this off.
 
 ## Differences between backends
 - Raw request bodies are written only by `files`. The database backends log metadata only (they carry face templates);

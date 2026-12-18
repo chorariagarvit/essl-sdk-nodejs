@@ -56,7 +56,7 @@
     },
     {
       "TableName": "essl-command-queue",
-      "_comment": "Commands waiting for a device (SK cmd_id = zero-padded number). Also holds, under reserved partitions: lock items KEY#<key> (same command already in flight), __tombstones__ (users deleted through the API) and __events__ (the webhook outbox). expires_at is the time-to-live attribute. open_serial is set only while a command is pending/sent, so the open_commands index is sparse.",
+      "_comment": "Commands waiting for a device (SK cmd_id = zero-padded number). Also holds, under reserved partitions: lock items KEY#<key> (same command already in flight), __tombstones__ (users deleted through the API) and __events__ (the webhook outbox). expires_at is the time-to-live attribute. open_serial is set only while a command is pending/sent, so the open_commands index is sparse. unanswered counts deliveries the device never answered.",
       "BillingMode": "PAY_PER_REQUEST",
       "DeletionProtectionEnabled": true,
       "AttributeDefinitions": [

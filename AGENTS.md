@@ -31,7 +31,7 @@ A Node.js (>=20, ES modules, no framework) receiver for eSSL / ZKTeco AiFace Mar
 ```
 npm ci
 node --env-file=.env server.js            # copy .env.example to .env first
-STORAGE=files node test/e2e.mjs           # also: api addresses webhook health sync fingerprint changeid
+STORAGE=files node test/e2e.mjs           # also: api addresses webhook health sync fingerprint changeid card hardening rawlog resend
 node test/webhookmode.mjs                 # WEBHOOK=yes, no database
 ```
 Each test starts its own receiver on a random port with simulated devices. Tests run against the backend named by `STORAGE=` (database backends need their env: `DATABASE_URL`, `MYSQL_URL` with `MYSQL_SSL=require`, `MONGODB_URI`, `DYNAMODB_ENDPOINT`). Every suite should pass on all five backends: if you change storage behaviour, change all backends and run them all.
@@ -39,15 +39,16 @@ Each test starts its own receiver on a random port with simulated devices. Tests
 ## Protocol facts you need
 - `GET /iclock/cdata` handshake; `POST /iclock/cdata?table=ATTLOG|OPERLOG|BIODATA`; `GET /iclock/getrequest` hands out commands as `C:<id>:<cmd>`; `POST /iclock/devicecmd` reports `ID=&Return=` (0 = ok, -1004 unsupported).
 - Commands: `DATA UPDATE USERINFO`, `DATA DEL_USER PIN=`, `DATA UPDATE BIODATA`, `DATA QUERY USERINFO`, `DATA QUERY BIODATA Type=9|1`. Type 9 = face, 1 = fingerprint. Old devices send fingerprints as `FP PIN=... FID=...` lines.
-- User ID (PIN) is digits only, 1-9 digits. Name max 17 chars. A device cannot rename a PIN: `POST /api/users/{pin}/change-id` copies the user and templates to the new PIN and optionally deletes the old one last.
-- Device timestamps are local IST with no zone on the wire.
+- User ID (PIN) is 1-14 letters or digits. Name max 17 chars. A device cannot rename a PIN: `POST /api/users/{pin}/change-id` copies the user and templates to the new PIN and optionally deletes the old one last.
+- Device timestamps are local time with no zone on the wire. `DEVICE_UTC_OFFSET` (default `+05:30`, IST) says which zone; it lives in `device-time.js`. Never hard-code `+05:30`. The SQL views in `db/schema/` hard-code the zone (SQL cannot read the env), so a change there is manual.
+- One unreadable ATTLOG line must be skipped, never thrown on (`splitAttlogLine` in `storage/common.js`): a 500 makes the device re-send the same batch forever.
 
 ## Rules that matter
 - **Webhook-only mode** (`WEBHOOK=yes`): no database, memory backend forced, needs `WEBHOOK_URL` + 16+ char `WEBHOOK_SECRET`, single instance, queue and undelivered events are lost on restart.
 - **Deletes use tombstones** (24 h) so the relay never copies a deleted user back. Keep that when touching the relay or delete code.
 - **Never expose** biometric templates, `raw_line` (can hold a device password) or card numbers to the HRMS read role unless a setting says so. `userView` in `api.js` and the grants in `db/schema/` define this.
 - Historical punches are never rewritten (including by change-id).
-- Commands are queued with a dedupe key (`enqueue(sn, cmd, key, source, reference)`) so the same thing is never queued twice while in flight. `source: 'api'` commands produce `command.completed` webhooks.
+- Commands are queued with a dedupe key (`enqueue(sn, cmd, key, source, reference)`) so the same thing is never queued twice while in flight. `source: 'api'` commands produce `command.completed` webhooks. A command handed out and never answered is re-sent, then failed (`requeueStale`, `COMMAND_TIMEOUT_SECONDS` / `COMMAND_MAX_ATTEMPTS`); failing it must release its in-flight lock in every backend.
 - Secrets: `.env`, `data/` (holds face templates) and `reference/` are git-ignored. Never commit them or put real tokens in docs or tests. Do not add Co-Authored-By or AI attribution trailers to commits.
 
 ## Adding a storage method

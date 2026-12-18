@@ -34,13 +34,13 @@ Use HTTPS in front of it (a load balancer or reverse proxy) if it crosses any ne
 | `POST /api/templates/download` `{types?, devices?}` | Same for every registered device |
 | `GET /api/devices/{serial}/templates` | What is stored: pin, type, hash. Metadata only |
 | `GET /api/devices/{serial}/templates/{key}` | One template **with its data** (sensitive), key like `5:9:0:0` URL-encoded |
-| `GET /api/commands/{serial}/{id}` | `pending`, `sent`, `done` or `failed` with the device's return code. The command text is not shown |
+| `GET /api/commands/{serial}/{id}` | `pending`, `sent`, `done` or `failed` with the device's return code, and `unanswered` (deliveries the device never answered). `failed` with `returnCode: null` adds `"error": "no answer from the device"`. The command text is not shown |
 
 ## Naming devices for a frontend
 A device's serial number identifies the hardware but not its role or place, so a person has to name it once. A frontend does that in two calls:
 1. `GET /api/devices?unassigned=1` shows devices that have connected and are waiting.
 2. `PUT /api/devices/{serial}` with `{"name":"Main gate entry","direction":"IN"}` names it. Until a device has a direction it is not "registered"
-   (with `REGISTERED_ONLY=1` its data is then ignored).
+   (its data is then ignored once any device is registered, unless `REGISTERED_ONLY=0`).
 
 ## Naming devices in calls
 A call names a device by its **address**, as listed in the `DEVICES` environment variable (see `.env.example`), or by its serial number.
@@ -97,7 +97,7 @@ Rules: pin 1 to 9 digits; name up to 17 characters with no tab, line break or `=
 (privilege 0). Templates downloaded from a device are stored by the receiver automatically as they arrive.
 
 ## Changing a user's ID
-Punches already recorded keep the old ID (nothing in the history is rewritten); new punches arrive under the new one. The webhook event `user.id_changed` (`{oldPin, newPin, oldIdRemoved, devices}`) tells the HRMS to link the two. It is sent when the request is accepted: confirm each device's result with `command.completed` or `GET /api/commands/{serial}/{id}`. Safest order: call without `deleteOld`, check the commands are `done`, then `DELETE` the old ID. The ID must be 1-9 digits, and `001` and `1` are different IDs.
+Punches already recorded keep the old ID (nothing in the history is rewritten); new punches arrive under the new one. The webhook event `user.id_changed` (`{oldPin, newPin, oldIdRemoved, devices}`) tells the HRMS to link the two. It is sent when the request is accepted: confirm each device's result with `command.completed` or `GET /api/commands/{serial}/{id}`. Safest order: call without `deleteOld`, check the commands are `done`, then `DELETE` the old ID. The ID must be 1-14 letters or digits, and `001` and `1` are different IDs.
 
 ## Delete and the relay
 The relay copies users between devices, so a plain delete on one device would be copied back. A delete therefore leaves a
@@ -116,6 +116,9 @@ curl -u api:$API_PASSWORD -X POST localhost:8082/api/devices/TBS2262800817/templ
 ## Limits
 - A delete reaches a device only while the device is connected and polling. If it is off, the command waits in the queue.
 - Fingerprint download (`types:[1]`) is untested: the AiFace Mars has no fingerprint reader. Face (`9`) is tested on real devices.
-- Commands are not retried: a `failed` result (for example `-1004`) needs a person to look at it.
-- A command the device never reports on keeps its in-flight lock (an identical call answers `already-queued`). On DynamoDB the lock
-  expires after an hour; on the other backends it stays until a result arrives.
+- A command the device **refused** (a `failed` result with a return code, for example `-1004`) is not retried: it needs a person to look at it.
+- A command the device took but **never answered** (it lost power or network, or the reply was lost) is handed out again after
+  `COMMAND_TIMEOUT_SECONDS` (default 300). After `COMMAND_MAX_ATTEMPTS` (default 3) unanswered deliveries it is marked `failed` with
+  `returnCode: null`, its in-flight lock is released (an identical call is queued again instead of answering `already-queued`), and
+  `command.completed` is sent. Every command this receiver sends is safe to run twice. A device that is off is not counted against:
+  the check runs when the device polls. An answer that arrives after giving up still records the real result.

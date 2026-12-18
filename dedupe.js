@@ -1,7 +1,8 @@
 // Duplicate-punch filter, shared by the receiver, the storage-backed paths and backfill.js.
 // A punch is rejected if the same user on the same device already has an ACCEPTED punch within windowSeconds
 // (either side of it, so out-of-order uploads of old logs are handled), or if it is an exact resend.
-export const toMs = p => new Date(p.time.replace(' ', 'T') + '+05:30').getTime();   // device time is IST
+import { deviceMs } from './device-time.js';
+export const toMs = p => deviceMs(p.time);   // device time is local to DEVICE_UTC_OFFSET (default IST)
 
 // Pure decision. `times` = epoch ms of already-accepted punches for the same device + user (at least the nearby ones).
 // -> { ok: true } | { ok: false, reason: 'resend' | 'within-window' }

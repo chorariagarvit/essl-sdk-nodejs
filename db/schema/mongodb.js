@@ -18,7 +18,7 @@ function ensure(name, properties, required = []) {
 // devices: _id is the device serial number
 ensure('devices', { _id: str, name: str, direction: dirEnum, ip: str, model: str, firmware: str, user_count: num, log_count: num, last_seen_at: date, created_at: date, updated_at: date });
 
-// punches: one document per counted verification. punched_at is UTC; time_ist and work_date are the device's local (IST) time and date.
+// punches: one document per counted verification. punched_at is UTC; time_ist and work_date are the device's local time and date (DEVICE_UTC_OFFSET, default IST; the name stays time_ist).
 ensure('punches', { sn: str, pin: str, punched_at: date, time_ist: str, work_date: str, direction: dirEnum, state: str, state_code: num, verify_method: str, verify_code: num, device_status: num, workcode: str, received_at: date }, ['sn', 'pin', 'punched_at']);
 d.punches.createIndex({ sn: 1, pin: 1, punched_at: 1 }, { unique: true, name: 'punches_unique' });      // makes re-sends harmless
 d.punches.createIndex({ work_date: 1 }, { name: 'by_work_date' });
@@ -34,7 +34,7 @@ d.face_templates.createIndex({ sn: 1, pin: 1 }, { name: 'tpl_by_device' });
 // command_queue: commands waiting for a device to collect them. `id` is the device-side command id (C:<id>).
 // open_key exists only while a keyed command is pending/sent: the unique sparse index is the "same command already in flight" lock.
 ensure('command_queue', { sn: str, id: num, cmd: str, key: str, open_key: str, source: str, reference: str, status: { enum: ['pending', 'sent', 'done', 'failed'] },
-  return_code: num, queued_at: date, sent_at: date, done_at: date, expires_at: date }, ['sn', 'id', 'cmd', 'status']);
+  return_code: num, unanswered: num, queued_at: date, sent_at: date, done_at: date, expires_at: date }, ['sn', 'id', 'cmd', 'status']);
 d.command_queue.createIndex({ sn: 1, id: 1 }, { unique: true, name: 'cmd_id' });
 d.command_queue.createIndex({ sn: 1, status: 1, id: 1 }, { name: 'poll' });
 d.command_queue.createIndex({ open_key: 1 }, { unique: true, sparse: true, name: 'in_flight' });

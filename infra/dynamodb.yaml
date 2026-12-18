@@ -64,7 +64,7 @@ Resources:
       AttributeDefinitions:
         - { AttributeName: employee_pin,  AttributeType: S }
         - { AttributeName: punch_key,     AttributeType: S }
-        - { AttributeName: work_date,     AttributeType: S }   # IST calendar date, YYYY-MM-DD
+        - { AttributeName: work_date,     AttributeType: S }   # device-local calendar date (DEVICE_UTC_OFFSET, default IST), YYYY-MM-DD
         - { AttributeName: date_key,      AttributeType: S }   # <UTC timestamp>#<employee_pin>#<serial>
         - { AttributeName: serial_number, AttributeType: S }
       KeySchema:

@@ -1,6 +1,7 @@
 // Aurora / PostgreSQL backend. Schema: db/001_create_essl_attendance.sql + db/002_add_raw_lines.sql
 // Connection: DATABASE_URL (e.g. postgres://user:pass@host:5432/essl_attendance) or the standard PG* variables.
 import { parseInfo, VERIFY_CODE, toUtcIso, redactTemplates, parseTemplateLine } from './common.js';
+import { deviceIso } from '../device-time.js';
 
 export async function createPostgresStorage() {
   const { default: pg } = await import('pg');
@@ -55,7 +56,7 @@ export async function createPostgresStorage() {
         `INSERT INTO attendance.punches (serial_number, user_pin, punched_at, direction, state_code, state, verify_method, verify_code, device_status, workcode)
          VALUES ($1,$2,$3::timestamptz,$4,$5,$6,$7,$8,$9,$10)
          ON CONFLICT ON CONSTRAINT punches_unique DO NOTHING`,
-        [p.sn, p.pin, p.time.replace(' ', 'T') + '+05:30', p.direction || 'UNKNOWN', p.stateCode ?? null, p.state ?? null,
+        [p.sn, p.pin, deviceIso(p.time), p.direction || 'UNKNOWN', p.stateCode ?? null, p.state ?? null,
          p.verify ?? null, VERIFY_CODE[p.verify] ?? null, Number.isFinite(Number(p.status)) ? Number(p.status) : null, p.workcode ?? null]);
       return rowCount === 1;
     },
@@ -120,6 +121,22 @@ export async function createPostgresStorage() {
          RETURNING id, command`, [sn, limit]);
       return rows.sort((a, b) => a.id - b.id).map(r => ({ id: Number(r.id), cmd: r.command }));
     },
+    // A command handed out more than timeoutSeconds ago with no answer (the device lost power or network, or the reply was lost) goes back to
+    // pending and is handed out again; after maxAttempts unanswered deliveries it is marked failed with no return code. Either way its
+    // "already in flight" lock is released when it fails, so the same action can be queued again. Every command this app sends is safe to run twice.
+    // Needs the unanswered column (db/schema/postgres.sql, or db/005_command_unanswered.sql on an older install).
+    // -> { requeued: [ids], failed: [ids] }
+    async requeueStale(sn, { timeoutSeconds, maxAttempts }) {
+      // every SET expression sees the row as it was, so "unanswered + 1" is the new count throughout
+      const { rows } = await q(
+        `UPDATE attendance.command_queue SET unanswered = unanswered + 1,
+           status  = CASE WHEN unanswered + 1 >= $3 THEN 'failed' ELSE 'pending' END,
+           sent_at = CASE WHEN unanswered + 1 >= $3 THEN sent_at ELSE NULL END,
+           done_at = CASE WHEN unanswered + 1 >= $3 THEN now() ELSE NULL END
+         WHERE serial_number = $1 AND status = 'sent' AND sent_at < now() - make_interval(secs => $2)
+         RETURNING id, status`, [sn, timeoutSeconds, maxAttempts]);
+      return { requeued: rows.filter(r => r.status === 'pending').map(r => Number(r.id)), failed: rows.filter(r => r.status === 'failed').map(r => Number(r.id)) };
+    },
     async reportResult(sn, id, returnCode) {
       const code = Number(returnCode);
       const { rowCount } = await q(
@@ -131,7 +148,7 @@ export async function createPostgresStorage() {
     async getCommand(sn, id) {
       const { rows } = await q('SELECT * FROM attendance.command_queue WHERE serial_number=$1 AND id=$2', [sn, Number(id)]);
       const c = rows[0];
-      return c && { id: Number(c.id), status: c.status, returnCode: c.return_code, queuedAt: c.queued_at?.toISOString(), doneAt: c.done_at?.toISOString() ?? null, type: c.command.split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null };
+      return c && { id: Number(c.id), status: c.status, returnCode: c.return_code, queuedAt: c.queued_at?.toISOString(), doneAt: c.done_at?.toISOString() ?? null, type: c.command.split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null, unanswered: c.unanswered ?? 0 };
     },
 
     // Deleted-user markers (db/003_deleted_users.sql): stop the relay re-adding a user that was just removed (auto-expire).

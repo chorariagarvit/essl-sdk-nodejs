@@ -252,6 +252,7 @@ export function startApi({ storage, registered, deviceMap, onDeviceChanged, webh
             else results[sn] = { status: 'missing' };
             continue;
           }
+          if (!u.raw) { results[sn] = { status: 'unknown-record', reason: 'the stored copy of this user has no device record yet: run a sync first' }; continue; }
           const f = u.raw.split('\t').map(x => (name != null && x.startsWith('Name=') ? `Name=${name}` : card != null && x.startsWith('Card=') ? `Card=${card}` : x));
           const raw = f.join('\t');
           if (raw === u.raw) { results[sn] = { status: 'unchanged' }; continue; }
@@ -350,7 +351,7 @@ export function startApi({ storage, registered, deviceMap, onDeviceChanged, webh
       const failed = states.filter(c => c.status === 'failed');
       const out = { device: { serial: sn, ...(list[sn]?.name ? { name: list[sn].name } : {}), direction: list[sn]?.direction ?? null }, complete, syncedAt: new Date().toISOString(),
         commands: states.map(c => ({ id: c.id, what: c.what, status: c.status, returnCode: c.returnCode ?? null })),
-        ...(failed.length ? { warnings: failed.map(c => `${c.what}: the device refused (return code ${c.returnCode}), so that part is missing`) } : {}),
+        ...(failed.length ? { warnings: failed.map(c => c.returnCode == null ? `${c.what}: the device never answered, so that part is missing` : `${c.what}: the device refused (return code ${c.returnCode}), so that part is missing`) } : {}),
         ...(complete ? {} : { warnings: [`not finished in ${wait} s${seen == null || seen > 120 ? `: the device was last heard from ${seen == null ? 'never' : seen + ' s ago'}` : ''}. The commands stay queued; read the result later with GET /api/devices/${sn}/biodata`] }) };
       if (complete) Object.assign(out, await snapshot(sn, { since, includeData, includeCard }));
       return send(res, complete ? 200 : 202, out);
@@ -415,7 +416,7 @@ export function startApi({ storage, registered, deviceMap, onDeviceChanged, webh
     if (m === 'GET' && seg[1] === 'commands' && seg.length === 4) {
       if (!/^\d{1,12}$/.test(seg[3])) throw new HttpError(400, 'bad command id');
       const cmd = await storage.getCommand((await targets([seg[2]]))[0], seg[3]);
-      return cmd ? send(res, 200, cmd) : send(res, 404, { error: 'command not found' });
+      return cmd ? send(res, 200, { ...cmd, ...(cmd.status === 'failed' && cmd.returnCode == null ? { error: 'no answer from the device' } : {}) }) : send(res, 404, { error: 'command not found' });
     }
     throw new HttpError(404, 'not found');
   }

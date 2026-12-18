@@ -1,4 +1,5 @@
 // Helpers shared by the storage backends.
+import { deviceDate } from '../device-time.js';
 export const VERIFY_CODE = { password: 0, fingerprint: 1, card: 4, face: 15 };
 
 // The device's INFO string: "ZAM230-NF50VA-Ver1.3.9,<users>,<fp>,<logs>,<ip>,..."
@@ -10,12 +11,23 @@ export function parseInfo(info) {
   return { model: m ? m[1] : f[0] || null, firmware: m ? m[2] : null, userCount: num(f[1]), logCount: num(f[3]) };
 }
 
-// Device punch time is IST with no zone on the wire.
-export const toUtcIso = time => new Date(time.replace(' ', 'T') + '+05:30').toISOString().replace('.000Z', 'Z');
+// Device punch time has no zone on the wire: it is local to DEVICE_UTC_OFFSET (default +05:30).
+export const toUtcIso = time => deviceDate(time).toISOString().replace('.000Z', 'Z');
 
 // Template identity used by the receiver: "<pin>:<type>:<no>:<index>"
 export const tkey = (pin, type, no, idx) => `${pin}:${type}:${no}:${idx}`;
-export const redactTemplates = s => String(s ?? '').replace(/(\bTmp=)[^\t\n]*/g, '$1<redacted>');
+// Template data in a request body: "Tmp=" (BIODATA) and "TMP=" (older FP lines). The name is kept, the data replaced.
+export const redactTemplates = s => String(s ?? '').replace(/(\bTmp=)[^\t\n]*/gi, '$1<redacted>');
+
+// One ATTLOG line: PIN <TAB> YYYY-MM-DD HH:MM:SS <TAB> status <TAB> verify <TAB> workcode ...  -> its fields, or null when it is not a
+// usable punch. A line the receiver cannot read must be skipped, never thrown on: an error answers 500, the device re-sends the same
+// batch forever, and no later punch from that device ever arrives.
+const ATT_TIME = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/;
+export function splitAttlogLine(line) {
+  const [pin, time, status, verify, workcode] = String(line ?? '').trim().split('\t');
+  if (!/^\S{1,24}$/.test(pin || '') || !ATT_TIME.test(time || '') || Number.isNaN(deviceDate(time).getTime())) return null;
+  return { pin, time, status, verify, workcode };
+}
 
 // A stored template line comes in one of two shapes:
 //   BIODATA (newer devices, any biometric):   Pin=5<TAB>No=0<TAB>Index=0<TAB>Valid=1<TAB>Duress=0<TAB>Type=9<TAB>MajorVer=36<TAB>MinorVer=1<TAB>Format=0<TAB>Tmp=<base64>

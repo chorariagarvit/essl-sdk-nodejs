@@ -1,14 +1,53 @@
 // Files backend: JSON / JSONL under ./data (the original storage). Single process only.
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync, renameSync, statSync } from 'node:fs';
 import { toMs } from '../dedupe.js';
 import { parseInfo } from './common.js';
 
 const DIR = process.env.DATA_DIR || 'data';
 const F = n => `${DIR}/${n}`;
-const loadJson = (f, d) => { try { return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : d; } catch { return d; } };
-const saveJson = (f, v) => { mkdirSync(DIR, { recursive: true, mode: 0o700 }); writeFileSync(f, JSON.stringify(v, null, 2), { mode: 0o600 }); };
+// Reads are cached per file and refreshed only when the file changed on disk (size + mtime), so a device poll does not re-parse a big
+// queue, yet set-device.js / queue-cmd.js running as separate processes are still seen. Callers get a private copy (they mutate it, then save).
+const cache = new Map();                                    // file -> { sig, text }
+const sigOf = f => { try { const st = statSync(f); return `${st.size}:${st.mtimeMs}`; } catch { return null; } };
+const loadJson = (f, d) => {
+  const sig = sigOf(f);
+  if (sig == null) return d;
+  let c = cache.get(f);
+  if (!c || c.sig !== sig) { try { c = { sig, text: readFileSync(f, 'utf8') }; } catch { return d; } cache.set(f, c); }
+  try { return JSON.parse(c.text); } catch { return d; }
+};
+// Written to a temporary file and renamed into place: a crash or a full disk can never leave a half-written (corrupt) file behind.
+const saveJson = (f, v, pretty = false) => {
+  mkdirSync(DIR, { recursive: true, mode: 0o700 });
+  const text = JSON.stringify(v, null, pretty ? 2 : 0), tmp = `${f}.${process.pid}.tmp`;
+  writeFileSync(tmp, text, { mode: 0o600 });
+  renameSync(tmp, f);
+  cache.set(f, { sig: sigOf(f), text });
+};
 const appendLine = (f, o) => { mkdirSync(DIR, { recursive: true, mode: 0o700 }); appendFileSync(f, JSON.stringify(o) + '\n', { mode: 0o600 }); };
 const readLines = f => { try { return readFileSync(f, 'utf8').split('\n').filter(Boolean).map(JSON.parse); } catch { return []; } };
+
+// Command ids only go up, even after old commands are archived: the counter lives in its own file.
+const nextId = queue => {
+  let top = loadJson(F('queue-seq.json'), { last: 0 }).last;
+  for (const list of Object.values(queue)) for (const c of list) if (c.id > top) top = c.id;      // (a loop, not Math.max(...all): a huge spread overflows the stack)
+  saveJson(F('queue-seq.json'), { last: top + 1 });
+  return top + 1;
+};
+// Finished commands older than QUEUE_RETENTION_DAYS (default 30) move to queue-archive.jsonl, so queue.json (re-written on every poll that hands out work) stays small.
+const KEEP_MS = Math.max(0, Number(process.env.QUEUE_RETENTION_DAYS ?? 30)) * 86400000;
+let lastCompact = 0;
+function compact(queue) {
+  if (Date.now() - lastCompact < 3600000) return;           // at most hourly
+  lastCompact = Date.now();
+  const cutoff = new Date(Date.now() - KEEP_MS).toISOString();
+  for (const [sn, list] of Object.entries(queue)) {
+    const old = list.filter(c => (c.status === 'done' || c.status === 'failed') && (c.doneAt || c.queuedAt) < cutoff);
+    if (!old.length) continue;
+    for (const c of old) appendLine(F('queue-archive.jsonl'), { sn, ...c });
+    queue[sn] = list.filter(c => !old.includes(c));
+  }
+}
 
 export function createFilesStorage() {
   let times = new Map();            // "sn|pin" -> epoch ms of stored punches (for the duplicate check)
@@ -36,12 +75,12 @@ export function createFilesStorage() {
     async touchDevice(sn, { ip, info, direction } = {}) {
       const d = loadJson(F('devices.json'), {});
       d[sn] = { ...d[sn], ip, lastSeen: new Date().toISOString(), ...(info ? { info } : {}), ...(direction ? { direction } : {}) };
-      saveJson(F('devices.json'), d);
+      saveJson(F('devices.json'), d, true);
     },
     async setDevice(sn, { direction, name } = {}) {
       const d = loadJson(F('devices.json'), {});
       d[sn] = { ...d[sn], ...(direction ? { direction } : {}), ...(name ? { name } : {}) };
-      saveJson(F('devices.json'), d);
+      saveJson(F('devices.json'), d, true);
     },
     async listDevices() {
       const d = loadJson(F('devices.json'), {});
@@ -77,7 +116,8 @@ export function createFilesStorage() {
     async enqueue(sn, cmd, key, source = 'manual', reference = null) {
       const queue = loadJson(F('queue.json'), {});
       if (key && (queue[sn] || []).some(c => c.key === key && (c.status === 'pending' || c.status === 'sent'))) return null;
-      const id = Math.max(0, ...Object.values(queue).flat().map(c => c.id)) + 1;
+      const id = nextId(queue);
+      compact(queue);
       (queue[sn] ??= []).push({ id, cmd, ...(key ? { key } : {}), status: 'pending', queuedAt: new Date().toISOString(), source, ...(reference ? { reference } : {}) });
       saveJson(F('queue.json'), queue);
       return id;
@@ -90,6 +130,21 @@ export function createFilesStorage() {
       saveJson(F('queue.json'), queue);
       return pending.map(c => ({ id: c.id, cmd: c.cmd }));
     },
+    // A command handed out more than timeoutSeconds ago with no answer (the device lost power or network, or the reply was lost) goes back to
+    // pending and is handed out again; after maxAttempts unanswered deliveries it is marked failed with no return code. Either way its
+    // "already in flight" lock is released when it fails, so the same action can be queued again. Every command this app sends is safe to run twice.
+    // -> { requeued: [ids], failed: [ids] }
+    async requeueStale(sn, { timeoutSeconds, maxAttempts }) {
+      const queue = loadJson(F('queue.json'), {}), cutoff = new Date(Date.now() - timeoutSeconds * 1000).toISOString(), out = { requeued: [], failed: [] };
+      for (const c of queue[sn] || []) {
+        if (c.status !== 'sent' || !c.sentAt || c.sentAt >= cutoff) continue;
+        c.unanswered = (c.unanswered || 0) + 1;
+        if (c.unanswered >= maxAttempts) { c.status = 'failed'; c.doneAt = new Date().toISOString(); out.failed.push(c.id); }
+        else { c.status = 'pending'; delete c.sentAt; out.requeued.push(c.id); }
+      }
+      if (out.requeued.length || out.failed.length) saveJson(F('queue.json'), queue);
+      return out;
+    },
     async reportResult(sn, id, returnCode) {
       const queue = loadJson(F('queue.json'), {});
       const c = (queue[sn] || []).find(x => String(x.id) === String(id));
@@ -101,7 +156,7 @@ export function createFilesStorage() {
 
     async getCommand(sn, id) {
       const c = (loadJson(F('queue.json'), {})[sn] || []).find(x => String(x.id) === String(id));
-      return c && { id: c.id, status: c.status, returnCode: c.return != null ? Number(c.return) : null, queuedAt: c.queuedAt, doneAt: c.doneAt ?? null, type: c.cmd.split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null };
+      return c && { id: c.id, status: c.status, returnCode: c.return != null ? Number(c.return) : null, queuedAt: c.queuedAt, doneAt: c.doneAt ?? null, type: c.cmd.split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null, unanswered: c.unanswered ?? 0 };
     },
 
     // Deleted-user markers: stop the relay re-adding a user that was just removed (auto-expire).

@@ -41,7 +41,7 @@ async function boot(env = {}) {
   const child = spawn('node', [join(ROOT, 'server.js')], { cwd: work, stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, PORT: String(PORT), API_PORT: String(API), API_PASSWORD: PASS, API_HOST: '127.0.0.1',
       WEBHOOK_URL: `http://127.0.0.1:${mockPort}/hook`, WEBHOOK_SECRET: SECRET, WEBHOOK_POLL_SECONDS: '0.3', WEBHOOK_BACKOFF_SECONDS: '1,1,1,1',
-      WEBHOOK_MAX_ATTEMPTS: '4', DIRECTION_REFRESH_SECONDS: '1', ...env } });
+      WEBHOOK_MAX_ATTEMPTS: '4', DIRECTION_REFRESH_SECONDS: '1', REGISTERED_ONLY: '0', ...env } });
   let out = ''; child.stdout.on('data', d => out += d); child.stderr.on('data', d => out += d);
   for (let i = 0; ; i++) { try { if ((await fetch(`http://127.0.0.1:${API}/api/devices`)).status === 401) break; } catch {} await sleep(250); if (i > 60) { console.log(out); process.exit(1); } }
   const dev = (p, sn) => fetch(`http://127.0.0.1:${PORT}/iclock/${p}${p.includes('?') ? '&' : '?'}SN=${sn}`).then(r => r.text());

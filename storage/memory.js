@@ -84,6 +84,20 @@ export function createMemoryStorage() {
       out.forEach(c => { c.status = 'sent'; c.sentAt = iso(); });
       return out.map(c => ({ id: c.id, cmd: c.cmd }));
     },
+    // A command handed out more than timeoutSeconds ago with no answer (the device lost power or network, or the reply was lost) goes back to
+    // pending and is handed out again; after maxAttempts unanswered deliveries it is marked failed with no return code. Either way its
+    // "already in flight" lock is released when it fails, so the same action can be queued again. Every command this app sends is safe to run twice.
+    // -> { requeued: [ids], failed: [ids] }
+    async requeueStale(sn, { timeoutSeconds, maxAttempts }) {
+      const cutoff = Date.now() - timeoutSeconds * 1000, out = { requeued: [], failed: [] };
+      for (const c of commands) {
+        if (c.sn !== sn || c.status !== 'sent' || !c.sentAt || Date.parse(c.sentAt) >= cutoff) continue;
+        c.unanswered = (c.unanswered || 0) + 1;
+        if (c.unanswered >= maxAttempts) { c.status = 'failed'; c.doneAt = iso(); out.failed.push(c.id); }
+        else { c.status = 'pending'; delete c.sentAt; out.requeued.push(c.id); }
+      }
+      return out;
+    },
     async reportResult(sn, id, returnCode) {
       const c = commands.find(x => x.sn === sn && String(x.id) === String(id));
       if (!c) return false;
@@ -93,7 +107,7 @@ export function createMemoryStorage() {
     async getCommand(sn, id) {
       const c = commands.find(x => x.sn === sn && String(x.id) === String(id));
       return c && { id: c.id, status: c.status, returnCode: c.return != null ? Number(c.return) : null, queuedAt: c.queuedAt, doneAt: c.doneAt ?? null,
-        type: c.cmd.split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null };
+        type: c.cmd.split(' ').slice(0, 3).join(' '), source: c.source ?? null, reference: c.reference ?? null, unanswered: c.unanswered ?? 0 };
     },
 
     async markDeleted(pin, ttlSeconds = 86400) { deleted.set(pin, Date.now() + ttlSeconds * 1000); },

@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS command_queue (
     source         VARCHAR(20) NOT NULL DEFAULT 'manual',
     reference      VARCHAR(64) NULL,
     status         ENUM('pending','sent','done','failed') NOT NULL DEFAULT 'pending',
-    return_code    INT NULL,
+    return_code    INT NULL,                       -- NULL on a failed command = the device never answered
+    unanswered     INT NOT NULL DEFAULT 0,         -- times it was handed out with no answer (re-sent until COMMAND_MAX_ATTEMPTS)
     queued_at      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     sent_at        DATETIME(3) NULL,
     done_at        DATETIME(3) NULL,
@@ -91,6 +92,10 @@ CREATE TABLE IF NOT EXISTS command_queue (
     KEY command_queue_poll_idx (serial_number, status, id),
     CONSTRAINT fk_queue_device FOREIGN KEY (serial_number) REFERENCES devices (serial_number)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+-- An install made before the unanswered column existed gets it when this file is run again (MySQL 8 has no ADD COLUMN IF NOT EXISTS).
+SET @have_unanswered := (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'command_queue' AND COLUMN_NAME = 'unanswered');
+SET @add_unanswered := IF(@have_unanswered = 0, 'ALTER TABLE command_queue ADD COLUMN unanswered INT NOT NULL DEFAULT 0 AFTER return_code', 'DO 0');
+PREPARE add_unanswered FROM @add_unanswered; EXECUTE add_unanswered; DEALLOCATE PREPARE add_unanswered;
 
 CREATE TABLE IF NOT EXISTS deleted_users (
     user_pin    VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -113,6 +118,8 @@ CREATE TABLE IF NOT EXISTS webhook_events (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- Views for the HRMS: no biometric data, no passwords.
+-- '+05:30' below (4 places) must match the receiver's DEVICE_UTC_OFFSET. If the devices run in another zone, change all four.
+-- The *_ist column names are kept as they are, so HRMS queries keep working.
 CREATE OR REPLACE VIEW v_punches AS
 SELECT p.id, p.user_pin AS employee_code, p.punched_at,
        CONVERT_TZ(p.punched_at, '+00:00', '+05:30') AS punched_at_ist,

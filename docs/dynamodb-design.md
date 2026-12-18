@@ -38,8 +38,8 @@ All on-demand billing, point-in-time recovery, deletion protection, `Retain` on 
   "work_date": "2026-11-27", "date_key": "2026-11-27T04:16:54Z#4#TBS2262800809",
   "received_at": "2026-11-27T04:16:55Z" }
 ```
-Device times are IST with no zone on the wire: convert to UTC before building the keys, and derive
-`work_date` from the IST time (so a 00:30 IST punch belongs to its IST day, not the previous UTC day).
+Device times are local time with no zone on the wire (`DEVICE_UTC_OFFSET`, default `+05:30` IST): convert to UTC before building the keys,
+and derive `work_date` from the local time (so a 00:30 IST punch belongs to its IST day, not the previous UTC day).
 
 `essl-command-queue`
 ```json
